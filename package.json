@@ -1,0 +1,44 @@
+{
+  "name": "codex-assistant",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Personal Local AI Assistant daemon trên macOS điều khiển qua Telegram Bot, chạy trên lõi codex app-server và codex-chatgpt-web Gateway.",
+  "type": "module",
+  "bin": {
+    "codex-assistant": "./dist/cli.js"
+  },
+  "scripts": {
+    "dev": "tsc -w",
+    "build:server": "tsc -p tsconfig.json",
+    "build:ui": "vite build",
+    "build": "npm run build:server && npm run build:ui",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.ui.json",
+    "sync:protocol": "node scripts/sync-codex-protocol.mjs",
+    "setup": "npm run build:server && node dist/cli.js setup",
+    "start": "npm run build:server && node dist/cli.js start",
+    "stop": "node dist/cli.js stop",
+    "status": "node dist/cli.js status",
+    "doctor": "npm run build:server && node dist/cli.js doctor",
+    "install:launchd": "npm run build && node scripts/install-launchd.mjs",
+    "test": "npm run build:server && node --test tests/unit/*.test.mjs tests/integration/*.test.mjs",
+    "verify": "npm run typecheck && npm run test && npm run build"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.9.1"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.13.5",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "lucide-react": "^0.483.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

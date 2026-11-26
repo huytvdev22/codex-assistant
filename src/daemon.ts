@@ -1,0 +1,176 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { CodexAppServerClient } from "./codex/codex-app-server-client.js";
+import { TurnQueueManager } from "./codex/turn-queue-manager.js";
+import { CodexHomeSynchronizer } from "./config/codex-home-sync.js";
+import { resolveAssistantPaths, type AssistantPaths } from "./config/paths.js";
+import { SettingsStore } from "./config/settings-store.js";
+import { ApprovalStore } from "./db/approval-store.js";
+import { AuditStore } from "./db/audit-store.js";
+import { AssistantDatabase } from "./db/database.js";
+import { TelegramStateStore } from "./db/telegram-state-store.js";
+import { ThreadStore } from "./db/thread-store.js";
+import { GatewayHealthWatcher } from "./gateway/gateway-health-watcher.js";
+import { MemoryLoader } from "./memory/memory-loader.js";
+import { PathPolicy } from "./security/path-policy.js";
+import { ApprovalPresenter } from "./telegram/approval-presenter.js";
+import { InboxDownloader } from "./telegram/inbox-downloader.js";
+import { TelegramApiClient } from "./telegram/telegram-api-client.js";
+import { TelegramBotService } from "./telegram/telegram-bot-service.js";
+import { AdminServer } from "./web/admin-server.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+export class AssistantDaemon {
+  public readonly paths: AssistantPaths;
+  public readonly database: AssistantDatabase;
+  public readonly settingsStore: SettingsStore;
+  public readonly threadStore: ThreadStore;
+  public readonly approvalStore: ApprovalStore;
+  public readonly telegramStateStore: TelegramStateStore;
+  public readonly auditStore: AuditStore;
+  public readonly memoryLoader: MemoryLoader;
+  public readonly pathPolicy: PathPolicy;
+  public readonly adminServer: AdminServer;
+  public readonly homeSync: CodexHomeSynchronizer;
+  public readonly codexClient: CodexAppServerClient;
+  public readonly turnQueue: TurnQueueManager;
+  public readonly telegramApi: TelegramApiClient;
+  public readonly approvalPresenter: ApprovalPresenter;
+  public readonly inboxDownloader: InboxDownloader;
+  public readonly telegramBot: TelegramBotService;
+  public readonly gatewayWatcher: GatewayHealthWatcher;
+
+  constructor(paths: AssistantPaths = resolveAssistantPaths()) {
+    this.paths = paths;
+    this.database = new AssistantDatabase(paths.databasePath);
+    this.settingsStore = new SettingsStore(paths);
+    this.threadStore = new ThreadStore(this.database.db);
+    this.approvalStore = new ApprovalStore(this.database.db);
+    this.telegramStateStore = new TelegramStateStore(this.database.db);
+    this.auditStore = new AuditStore(this.database.db);
+    this.memoryLoader = new MemoryLoader(paths);
+    this.memoryLoader.ensureWorkspaceScaffold();
+
+    this.pathPolicy = new PathPolicy(
+      paths,
+      () => this.settingsStore.getInternal().security.allowedRoots,
+    );
+
+    const mcpScriptPath = path.join(__dirname, "mcp", "assistant-telegram-mcp.js");
+    const uiDistDir = path.resolve(__dirname, "ui");
+
+    this.adminServer = new AdminServer({
+      paths,
+      uiDistDir,
+      settingsStore: this.settingsStore,
+      threadStore: this.threadStore,
+      approvalStore: this.approvalStore,
+      auditStore: this.auditStore,
+      memoryLoader: this.memoryLoader,
+      pathPolicy: this.pathPolicy,
+      getHomeSync: () => this.homeSync,
+      getCodexClient: () => this.codexClient,
+      getTurnQueue: () => this.turnQueue,
+      getTelegramApi: () => this.telegramApi,
+      getTelegramBot: () => this.telegramBot,
+      getGatewayWatcher: () => this.gatewayWatcher,
+    });
+
+    this.homeSync = new CodexHomeSynchronizer(
+      paths,
+      mcpScriptPath,
+      () => this.adminServer.getInternalMcpUrl(),
+      () => this.adminServer.getInternalSecret(),
+    );
+
+    this.codexClient = new CodexAppServerClient({
+      codexHomeDir: paths.codexHomeDir,
+    });
+
+    this.turnQueue = new TurnQueueManager(
+      this.codexClient,
+      paths,
+      this.settingsStore,
+      this.homeSync,
+      this.threadStore,
+      this.memoryLoader,
+      this.pathPolicy,
+      this.auditStore,
+    );
+
+    this.telegramApi = new TelegramApiClient();
+    this.approvalPresenter = new ApprovalPresenter(
+      this.telegramApi,
+      this.approvalStore,
+      this.codexClient,
+      this.auditStore,
+    );
+    this.inboxDownloader = new InboxDownloader(paths, this.telegramApi);
+    this.telegramBot = new TelegramBotService(
+      this.telegramApi,
+      this.settingsStore,
+      this.telegramStateStore,
+      this.threadStore,
+      this.turnQueue,
+      this.approvalPresenter,
+      this.inboxDownloader,
+      this.homeSync,
+      this.auditStore,
+    );
+
+    this.turnQueue.setServerRequestHandler(async (req, thread) => {
+      const settings = this.settingsStore.getInternal();
+      if (!settings.telegram.botToken || !settings.telegram.allowedChatId) {
+        this.codexClient.respondErrorToServerRequest(req.id, "Telegram chưa được ghép nối.");
+        return;
+      }
+      await this.approvalPresenter.handleServerRequest(
+        settings.telegram.botToken,
+        settings.telegram.allowedChatId,
+        req,
+        thread,
+      );
+    });
+
+    this.gatewayWatcher = new GatewayHealthWatcher(
+      this.settingsStore,
+      this.auditStore,
+      (title, body) => this.telegramBot.sendSystemAlert(title, body),
+    );
+  }
+
+  async start(): Promise<void> {
+    this.approvalStore.expireAllPending("Daemon khởi động lại");
+    await this.adminServer.start();
+    this.homeSync.sync(this.settingsStore.getInternal());
+    this.telegramBot.start();
+    this.gatewayWatcher.start();
+
+    fs.mkdirSync(this.paths.dataDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(this.paths.pidFilePath, `${process.pid}\n`, { mode: 0o600 });
+
+    this.auditStore.log({
+      kind: "daemon.started",
+      actor: "system",
+      summary: `Daemon khởi chạy tại ${this.adminServer.getPublicUrl()}`,
+    });
+    console.log(`[codex-assistant] Đang chạy! Web UI: ${this.adminServer.getPublicUrl()}`);
+  }
+
+  async stop(): Promise<void> {
+    this.gatewayWatcher.stop();
+    this.telegramBot.stop();
+    await this.codexClient.stop();
+    await this.adminServer.stop();
+    try {
+      if (fs.existsSync(this.paths.pidFilePath)) {
+        fs.unlinkSync(this.paths.pidFilePath);
+      }
+    } catch {
+      // Bỏ qua.
+    }
+    this.database.close();
+  }
+}

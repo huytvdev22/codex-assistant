@@ -1,0 +1,121 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { AssistantPaths } from "../config/paths.js";
+
+const DEFAULT_PROFILE_MD = `# Hồ sơ người dùng (Profile)
+
+- **Cách xưng hô:** Bạn / Tôi
+- **Ngôn ngữ ưu tiên:** Tiếng Việt (giữ nguyên tên symbol, API, tên tệp bằng tiếng Anh)
+- **Múi giờ:** Asia/Ho_Chi_Minh (UTC+7)
+`;
+
+const DEFAULT_PREFERENCES_MD = `# Quy tắc làm việc của Trợ lý
+
+1. Chỉ tự do ghi/tạo tệp nháp trong \`~/CodexAssistant/\`. Khi cần chỉnh sửa hoặc di chuyển tệp trong \`~/Documents\`, \`~/Downloads\`, \`~/Desktop\`, thực hiện cẩn trọng và ưu tiên đưa tệp cần bỏ vào \`~/CodexAssistant/.trash/\` hoặc macOS Trash thay vì \`rm -rf\`.
+2. Trả lời ngắn gọn, đi thẳng vào kết quả phù hợp đọc trên màn hình điện thoại (Telegram).
+3. Khi người dùng yêu cầu "nhớ giúp tôi ...", hãy cập nhật có cấu trúc vào \`~/CodexAssistant/memory/notes.md\`.
+4. Khi cần gửi tệp hoặc ảnh kết quả về Telegram cho người dùng, gọi tool \`telegram_send_file\` hoặc \`telegram_send_photo\` thuộc MCP \`assistant_telegram\` và truyền đúng \`threadToken\` của cuộc trò chuyện hiện tại.
+`;
+
+const DEFAULT_NOTES_MD = `# Ghi chú dài hạn
+
+<!-- Trợ lý cập nhật các thông tin người dùng dặn ghi nhớ tại đây -->
+`;
+
+const MAX_MEMORY_SECTION_CHARS = 3500;
+
+export interface MemoryFiles {
+  profile: string;
+  preferences: string;
+  notes: string;
+}
+
+export class MemoryLoader {
+  constructor(private readonly paths: AssistantPaths) {}
+
+  ensureWorkspaceScaffold(): void {
+    const dirs = [
+      this.paths.workspaceDir,
+      this.paths.inboxDir,
+      this.paths.memoryDir,
+      this.paths.outputsDir,
+      this.paths.trashDir,
+    ];
+    for (const dir of dirs) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+
+    const defaults: Array<[string, string]> = [
+      [path.join(this.paths.memoryDir, "profile.md"), DEFAULT_PROFILE_MD],
+      [path.join(this.paths.memoryDir, "preferences.md"), DEFAULT_PREFERENCES_MD],
+      [path.join(this.paths.memoryDir, "notes.md"), DEFAULT_NOTES_MD],
+    ];
+
+    for (const [filePath, content] of defaults) {
+      if (!fs.existsSync(filePath)) {
+        fs.writeFileSync(filePath, content, "utf8");
+      }
+    }
+  }
+
+  readMemories(): MemoryFiles {
+    this.ensureWorkspaceScaffold();
+    const readSafe = (name: string): string => {
+      const p = path.join(this.paths.memoryDir, name);
+      try {
+        return fs.readFileSync(p, "utf8").trim().slice(0, MAX_MEMORY_SECTION_CHARS);
+      } catch {
+        return "";
+      }
+    };
+    return {
+      profile: readSafe("profile.md"),
+      preferences: readSafe("preferences.md"),
+      notes: readSafe("notes.md"),
+    };
+  }
+
+  writeMemoryFile(name: "profile" | "preferences" | "notes", content: string): void {
+    this.ensureWorkspaceScaffold();
+    const target = path.join(this.paths.memoryDir, `${name}.md`);
+    fs.writeFileSync(target, `${String(content ?? "").trimEnd()}\n`, "utf8");
+  }
+
+  buildDeveloperInstructions(options: {
+    threadToken: string;
+    allowedRoots: string[];
+    hardDenylistSummary: string[];
+  }): string {
+    const mem = this.readMemories();
+    const rootsList =
+      options.allowedRoots.length > 0
+        ? options.allowedRoots.map((r) => `- ${r}`).join("\n")
+        : "- (Không có thư mục phụ nào được cấp quyền)";
+
+    return [
+      "Bạn là Trợ lý AI Cá nhân cục bộ chạy trên máy macOS của người dùng, giao tiếp qua Telegram.",
+      `Workspace chính (tự do đọc/ghi): ${this.paths.workspaceDir}`,
+      `Inbox tệp từ Telegram: ${this.paths.inboxDir}`,
+      `Kho ghi nhớ dài hạn: ${this.paths.memoryDir}`,
+      `Thùng rác mềm (Soft Delete): ${this.paths.trashDir}`,
+      "",
+      `Mã định tuyến Telegram của cuộc trò chuyện này (threadToken): ${options.threadToken}`,
+      "BẮT BUỘC truyền chính xác threadToken này khi gọi `telegram_send_file` hoặc `telegram_send_photo`.",
+      "",
+      "Các thư mục được phép thao tác thêm (Allowed Roots):",
+      rootsList,
+      "",
+      "Vùng cấm cứng (TUYỆT ĐỐI không truy cập hoặc gửi ra ngoài):",
+      options.hardDenylistSummary.map((d) => `- ${d}`).join("\n"),
+      "",
+      "--- BỘ NHỚ CÁ NHÂN ---",
+      mem.profile,
+      "",
+      mem.preferences,
+      "",
+      mem.notes,
+    ]
+      .filter((line) => line !== undefined)
+      .join("\n");
+  }
+}
