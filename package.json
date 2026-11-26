@@ -24,7 +24,8 @@
     "verify": "npm run typecheck && npm run test && npm run build"
   },
   "dependencies": {
-    "better-sqlite3": "^11.9.1"
+    "better-sqlite3": "^11.9.1",
+    "telegramify-markdown": "^1.3.4"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",

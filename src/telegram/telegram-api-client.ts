@@ -1,3 +1,5 @@
+export type TelegramParseMode = "HTML" | "MarkdownV2";
+
 export interface TelegramApiResult<T = unknown> {
   ok: boolean;
   statusCode?: number;
@@ -146,6 +148,8 @@ export class TelegramApiClient {
     chatId: string;
     topicId?: number | null;
     textHtml: string;
+    parseMode?: TelegramParseMode;
+    fallbackPlainText?: string;
     replyMarkup?: unknown;
     replyToMessageId?: number | null;
     disableWebPagePreview?: boolean;
@@ -153,7 +157,7 @@ export class TelegramApiClient {
     const body: Record<string, unknown> = {
       chat_id: String(params.chatId),
       text: String(params.textHtml || "").slice(0, 4096),
-      parse_mode: "HTML",
+      parse_mode: params.parseMode ?? "HTML",
       disable_web_page_preview: params.disableWebPagePreview ?? true,
     };
     if (params.topicId !== null && params.topicId !== undefined) {
@@ -171,6 +175,9 @@ export class TelegramApiClient {
     if (!res.ok && res.error?.includes("can't parse entities")) {
       const plainBody = { ...body };
       delete plainBody.parse_mode;
+      if (params.fallbackPlainText !== undefined) {
+        plainBody.text = String(params.fallbackPlainText).slice(0, 4096);
+      }
       return this.callApi<{ message_id: number }>(params.botToken, "sendMessage", plainBody);
     }
     return res;
@@ -181,13 +188,15 @@ export class TelegramApiClient {
     chatId: string;
     messageId: number;
     textHtml: string;
+    parseMode?: TelegramParseMode;
+    fallbackPlainText?: string;
     replyMarkup?: unknown;
   }): Promise<TelegramApiResult<unknown>> {
     const body: Record<string, unknown> = {
       chat_id: String(params.chatId),
       message_id: Number(params.messageId),
       text: String(params.textHtml || "").slice(0, 4096),
-      parse_mode: "HTML",
+      parse_mode: params.parseMode ?? "HTML",
       disable_web_page_preview: true,
     };
     if (params.replyMarkup !== undefined) {
@@ -197,6 +206,9 @@ export class TelegramApiClient {
     if (!res.ok && res.error?.includes("can't parse entities")) {
       const plainBody = { ...body };
       delete plainBody.parse_mode;
+      if (params.fallbackPlainText !== undefined) {
+        plainBody.text = String(params.fallbackPlainText).slice(0, 4096);
+      }
       return this.callApi(params.botToken, "editMessageText", plainBody);
     }
     return res;

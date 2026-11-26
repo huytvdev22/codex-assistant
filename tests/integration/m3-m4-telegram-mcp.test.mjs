@@ -249,3 +249,45 @@ test("M4: assistant-telegram-mcp định tuyến đúng threadToken và gọi IP
     server.close();
   }
 });
+
+test("M4: TelegramApiClient hỗ trợ MarkdownV2 và fallback plain text khi lỗi parse entities", async () => {
+  const calls = [];
+  const fakeFetch = async (url, init) => {
+    const body = JSON.parse(String(init?.body || "{}"));
+    calls.push({ url: String(url), body });
+    if (body.parse_mode === "MarkdownV2" && body.text.includes("TRIGGER")) {
+      return new Response(
+        JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: can't parse entities" }),
+        { status: 400 },
+      );
+    }
+    return new Response(JSON.stringify({ ok: true, result: { message_id: calls.length } }), { status: 200 });
+  };
+
+  const api = new TelegramApiClient({ fetchImpl: fakeFetch });
+
+  const okRes = await api.sendMessage({
+    botToken: "123456:TEST_TOKEN",
+    chatId: "777",
+    textHtml: "*bold* `code`",
+    parseMode: "MarkdownV2",
+    fallbackPlainText: "**bold** `code`",
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.parse_mode, "MarkdownV2");
+
+  const fallbackRes = await api.editMessageText({
+    botToken: "123456:TEST_TOKEN",
+    chatId: "777",
+    messageId: 1,
+    textHtml: "TRIGGER\\_PARSE\\_ERR",
+    parseMode: "MarkdownV2",
+    fallbackPlainText: "TRIGGER_PARSE_ERR",
+  });
+  assert.equal(fallbackRes.ok, true);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1].body.parse_mode, "MarkdownV2");
+  assert.equal(calls[2].body.parse_mode, undefined);
+  assert.equal(calls[2].body.text, "TRIGGER_PARSE_ERR");
+});

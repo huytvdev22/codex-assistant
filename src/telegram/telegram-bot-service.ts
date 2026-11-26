@@ -1,3 +1,4 @@
+import telegramifyMarkdown from "telegramify-markdown";
 import type { TurnQueueManager } from "../codex/turn-queue-manager.js";
 import type { CodexHomeSynchronizer } from "../config/codex-home-sync.js";
 import type { SettingsStore } from "../config/settings-store.js";
@@ -11,6 +12,15 @@ import { escapeTelegramHtml, type TelegramApiClient } from "./telegram-api-clien
 const BACKOFF_MS = [2000, 5000, 15000, 30000];
 const PROGRESS_EDIT_THROTTLE_MS = 1800;
 const LONG_MESSAGE_THRESHOLD = 3500;
+
+function convertMarkdownToTelegramV2(markdown: string): string | null {
+  try {
+    const converted = telegramifyMarkdown(markdown, "escape").trim();
+    return converted || null;
+  } catch {
+    return null;
+  }
+}
 
 export interface TelegramPollingStatus {
   state: "stopped" | "listening" | "error";
@@ -178,11 +188,15 @@ export class TelegramBotService {
   async sendSystemAlert(title: string, bodyText: string): Promise<void> {
     const settings = this.settingsStore.getInternal();
     const { botToken, allowedChatId } = settings.telegram;
-    if (!botToken || !allowedChatId) return;
+    const primaryChatId = allowedChatId
+      .split(",")
+      .map((s) => s.trim())
+      .find(Boolean);
+    if (!botToken || !primaryChatId) return;
 
     await this.apiClient.sendMessage({
       botToken,
-      chatId: allowedChatId,
+      chatId: primaryChatId,
       textHtml: `🔔 <b>${escapeTelegramHtml(title)}</b>\n${escapeTelegramHtml(bodyText)}`,
     });
   }
@@ -263,10 +277,16 @@ export class TelegramBotService {
 
   private isAuthorized(chatId: unknown, userId: unknown): boolean {
     const settings = this.settingsStore.getInternal();
-    const expectedChat = settings.telegram.allowedChatId;
+    const expectedChats = settings.telegram.allowedChatId
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
     const expectedUser = settings.telegram.allowedUserId;
-    if (!expectedChat || !expectedUser) return false;
-    return String(chatId ?? "").trim() === expectedChat && String(userId ?? "").trim() === expectedUser;
+    if (expectedChats.length === 0 || !expectedUser) return false;
+    return (
+      expectedChats.includes(String(chatId ?? "").trim()) &&
+      String(userId ?? "").trim() === expectedUser
+    );
   }
 
   async handleUpdate(update: Record<string, unknown>): Promise<void> {
@@ -637,7 +657,33 @@ export class TelegramBotService {
             ? `⏹ Đã dừng theo yêu cầu.${result.finalText ? `\n\n${result.finalText}` : ""}`
             : `❌ Lỗi: ${result.error || "Không xác định"}`;
 
-      if (finalBody.length <= LONG_MESSAGE_THRESHOLD) {
+      const convertedMdV2 =
+        finalBody.length <= LONG_MESSAGE_THRESHOLD
+          ? convertMarkdownToTelegramV2(finalBody)
+          : null;
+
+      if (finalBody.length <= LONG_MESSAGE_THRESHOLD && convertedMdV2 && convertedMdV2.length <= 4096) {
+        if (placeholderId) {
+          await this.apiClient.editMessageText({
+            botToken: params.botToken,
+            chatId: params.chatId,
+            messageId: placeholderId,
+            textHtml: convertedMdV2,
+            parseMode: "MarkdownV2",
+            fallbackPlainText: finalBody,
+            replyMarkup: { inline_keyboard: [] },
+          });
+        } else {
+          await this.apiClient.sendMessage({
+            botToken: params.botToken,
+            chatId: params.chatId,
+            topicId: params.topicId,
+            textHtml: convertedMdV2,
+            parseMode: "MarkdownV2",
+            fallbackPlainText: finalBody,
+          });
+        }
+      } else if (finalBody.length <= LONG_MESSAGE_THRESHOLD) {
         const html = escapeTelegramHtml(finalBody);
         if (placeholderId) {
           await this.apiClient.editMessageText({
