@@ -18,8 +18,10 @@ import type { InboxDownloader } from "./inbox-downloader.js";
 import { escapeTelegramHtml, type TelegramApiClient } from "./telegram-api-client.js";
 
 const BACKOFF_MS = [2000, 5000, 15000, 30000];
-const PROGRESS_EDIT_THROTTLE_MS = 1800;
+const DM_PROGRESS_EDIT_THROTTLE_MS = 1200;
+const GROUP_PROGRESS_EDIT_THROTTLE_MS = 1800;
 const LONG_MESSAGE_THRESHOLD = 3500;
+const STREAM_PREVIEW_MAX_CHARS = 3500;
 const SKILL_SELECTION_TTL_MS = 10 * 60 * 1000;
 const REPLY_TEXT_MAX_CHARS = 2000;
 const TELEGRAM_CALLBACK_MAX_BYTES = 64;
@@ -1256,13 +1258,20 @@ export class TelegramBotService {
     settings: ReturnType<SettingsStore["getInternal"]>,
     editMessageId: number | null = null,
   ): Promise<void> {
-    const models = this.homeSync.readGatewayCatalog(settings.gateway.allowM365Copilot);
+    const models = await this.homeSync.fetchGatewayModels(
+      settings.gateway.baseUrl,
+      settings.gateway.allowM365Copilot,
+    );
     const rows: InlineButton[][] = [];
-    for (const m of models.slice(0, 12)) {
+    for (const m of models.slice(0, 24)) {
+      const callbackData = `mdl:${m.slug}`;
+      if (Buffer.byteLength(callbackData, "utf8") > TELEGRAM_CALLBACK_MAX_BYTES) {
+        continue;
+      }
       rows.push([
         {
           text: `${m.displayName} (${m.slug})`,
-          callback_data: `mdl:${m.slug}`,
+          callback_data: callbackData,
         },
       ]);
     }
@@ -1287,7 +1296,10 @@ export class TelegramBotService {
     editMessageId: number | null = null,
   ): Promise<void> {
     const currentModel = thread.modelOverride || this.homeSync.resolveEffectiveModel(settings);
-    const catalog = this.homeSync.readGatewayCatalog(settings.gateway.allowM365Copilot);
+    const catalog = await this.homeSync.fetchGatewayModels(
+      settings.gateway.baseUrl,
+      settings.gateway.allowM365Copilot,
+    );
     const modelMeta = catalog.find((m) => m.slug === currentModel);
     const supportedLevels: ReasoningEffortLevel[] =
       modelMeta && modelMeta.supportedReasoningLevels.length > 0
@@ -1689,10 +1701,64 @@ export class TelegramBotService {
         dirty: false,
       });
     }
+    const throttleMs =
+      params.topicId === null ? DM_PROGRESS_EDIT_THROTTLE_MS : GROUP_PROGRESS_EDIT_THROTTLE_MS;
     let lastEditAt = 0;
     let lastRendered = "";
     let finished = false;
     let editChain = Promise.resolve();
+    let pendingFlushTimer: NodeJS.Timeout | null = null;
+    let pendingRenderHtml: string | null = null;
+
+    const clearPendingFlush = (): void => {
+      if (pendingFlushTimer) {
+        clearTimeout(pendingFlushTimer);
+        pendingFlushTimer = null;
+      }
+      pendingRenderHtml = null;
+    };
+
+    const enqueuePlaceholderEdit = (nextHtml: string): void => {
+      if (finished || !placeholderId) return;
+      if (this.activePlaceholderByThread.get(thread.threadKey)?.dirty) return;
+      if (nextHtml === lastRendered) return;
+      lastEditAt = Date.now();
+      lastRendered = nextHtml;
+      editChain = editChain
+        .then(async () => {
+          if (finished || this.activePlaceholderByThread.get(thread.threadKey)?.dirty) return;
+          await this.apiClient.editMessageText({
+            botToken: params.botToken,
+            chatId: params.chatId,
+            messageId: placeholderId,
+            textHtml: nextHtml,
+            replyMarkup: {
+              inline_keyboard: [[{ text: "⏹ Dừng", callback_data: `stop:${thread.threadKey}` }]],
+            },
+          });
+        })
+        .catch(() => {});
+    };
+
+    const formatStreamingHtml = (evt: {
+      statusLine?: string;
+      text?: string;
+      isExecutingTool?: boolean;
+    }): string => {
+      const status = evt.statusLine || "Đang xử lý...";
+      if (evt.isExecutingTool) {
+        return `⚙️ <i>${escapeTelegramHtml(status)}</i>`.slice(0, 4000);
+      }
+      const rawText = String(evt.text || "").trim();
+      if (rawText) {
+        const visible =
+          rawText.length > STREAM_PREVIEW_MAX_CHARS
+            ? `...\n${rawText.slice(-(STREAM_PREVIEW_MAX_CHARS - 8))}`
+            : rawText;
+        return `${escapeTelegramHtml(visible)} ▌`.slice(0, 4000);
+      }
+      return `🤖 <i>${escapeTelegramHtml(status)}</i>`.slice(0, 4000);
+    };
 
     const typingTimer = setInterval(() => {
       void this.apiClient.sendChatAction({
@@ -1745,36 +1811,33 @@ export class TelegramBotService {
         onProgress: (evt) => {
           if (finished || !placeholderId) return;
           if (this.activePlaceholderByThread.get(thread.threadKey)?.dirty) return;
+          const nextHtml = formatStreamingHtml(evt);
+          if (nextHtml === lastRendered && !pendingRenderHtml) return;
+
           const now = Date.now();
-          if (now - lastEditAt < PROGRESS_EDIT_THROTTLE_MS && evt.type === "delta") {
+          const elapsed = now - lastEditAt;
+          if (evt.type === "delta" && elapsed < throttleMs) {
+            pendingRenderHtml = nextHtml;
+            if (!pendingFlushTimer) {
+              pendingFlushTimer = setTimeout(() => {
+                pendingFlushTimer = null;
+                const htmlToSend = pendingRenderHtml;
+                pendingRenderHtml = null;
+                if (htmlToSend) {
+                  enqueuePlaceholderEdit(htmlToSend);
+                }
+              }, Math.max(50, throttleMs - elapsed));
+            }
             return;
           }
-          const status = evt.statusLine || "Đang xử lý...";
-          const preview = evt.text
-            ? `\n\n${escapeTelegramHtml(evt.text.slice(-1500))}`
-            : "";
-          const nextHtml = `🤖 <i>${escapeTelegramHtml(status)}</i>${preview}`.slice(0, 4000);
-          if (nextHtml === lastRendered) return;
-          lastEditAt = now;
-          lastRendered = nextHtml;
-          editChain = editChain
-            .then(async () => {
-              if (finished || this.activePlaceholderByThread.get(thread.threadKey)?.dirty) return;
-              await this.apiClient.editMessageText({
-                botToken: params.botToken,
-                chatId: params.chatId,
-                messageId: placeholderId,
-                textHtml: nextHtml,
-                replyMarkup: {
-                  inline_keyboard: [[{ text: "⏹ Dừng", callback_data: `stop:${thread.threadKey}` }]],
-                },
-              });
-            })
-            .catch(() => {});
+
+          clearPendingFlush();
+          enqueuePlaceholderEdit(nextHtml);
         },
       });
 
       finished = true;
+      clearPendingFlush();
       await editChain;
       const targetPlaceholderId = await this.resolvePlaceholderForFinal(
         params.botToken,
@@ -1819,6 +1882,7 @@ export class TelegramBotService {
       }
     } catch (error) {
       finished = true;
+      clearPendingFlush();
       await editChain;
       const targetPlaceholderId = await this.resolvePlaceholderForFinal(
         params.botToken,
@@ -1831,6 +1895,7 @@ export class TelegramBotService {
         textHtml: `❌ <b>Lỗi xử lý:</b> ${escapeTelegramHtml(msg)}`,
       });
     } finally {
+      clearPendingFlush();
       clearInterval(typingTimer);
     }
   }

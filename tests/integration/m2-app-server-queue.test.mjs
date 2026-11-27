@@ -76,6 +76,36 @@ rl.on("line", (line) => {
       return;
     }
 
+    if (text.includes("TWO_STAGE_TOOL")) {
+      setTimeout(() => {
+        send({
+          method: "item/started",
+          params: { threadId, turnId, item: { id: "msg_pre", type: "agentMessage" } },
+        });
+        send({
+          method: "item/agentMessage/delta",
+          params: { threadId, turnId, itemId: "msg_pre", delta: "Để mình kiểm tra nhé." },
+        });
+        send({
+          method: "item/started",
+          params: { threadId, turnId, item: { id: "cmd_1", type: "commandExecution", command: "ls -la" } },
+        });
+        send({
+          method: "item/started",
+          params: { threadId, turnId, item: { id: "msg_final", type: "agentMessage" } },
+        });
+        send({
+          method: "item/agentMessage/delta",
+          params: { threadId, turnId, itemId: "msg_final", delta: "Kết quả cuối cùng." },
+        });
+        send({
+          method: "turn/completed",
+          params: { threadId, turn: { id: turnId, status: "completed", error: null } },
+        });
+      }, 15);
+      return;
+    }
+
     setTimeout(() => {
       send({
         method: "item/agentMessage/delta",
@@ -185,6 +215,20 @@ test("M2: CodexAppServerClient + TurnQueueManager xử lý turn, resume, approva
     });
     assert.equal(res2.status, "completed");
     assert.equal(res2.finalText, "Decision=accept");
+
+    const progressEvents = [];
+    const res3 = await queue.enqueueTurn({
+      chatId: "100",
+      topicId: null,
+      promptText: "TWO_STAGE_TOOL",
+      onProgress: (evt) => progressEvents.push(evt),
+    });
+    assert.equal(res3.status, "completed");
+    assert.equal(res3.finalText, "Kết quả cuối cùng.");
+    assert.equal(
+      progressEvents.some((e) => e.type === "status" && e.isExecutingTool === true),
+      true,
+    );
 
     threadStore.setModelOverride("100:dm", "m365-copilot");
     const blocked = await queue.enqueueTurn({

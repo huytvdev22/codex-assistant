@@ -39,6 +39,8 @@ export interface AssistantSettings {
   };
   skills: {
     inheritHostCodexSkills: boolean;
+    inheritedHostSkillNames: string[];
+    disabledSkills: string[];
     extraDirs: string[];
   };
   webUi: {
@@ -109,6 +111,8 @@ export function createDefaultSettings(paths: AssistantPaths): AssistantSettings 
     },
     skills: {
       inheritHostCodexSkills: true,
+      inheritedHostSkillNames: ["gemini-image"],
+      disabledSkills: [],
       extraDirs: [],
     },
     webUi: {
@@ -264,6 +268,24 @@ export class SettingsStore {
           typeof skills.inheritHostCodexSkills === "boolean"
             ? skills.inheritHostCodexSkills
             : defaults.skills.inheritHostCodexSkills,
+        inheritedHostSkillNames: Array.isArray(skills.inheritedHostSkillNames)
+          ? Array.from(
+              new Set(
+                skills.inheritedHostSkillNames
+                  .map((name) => String(name || "").trim())
+                  .filter(Boolean),
+              ),
+            )
+          : defaults.skills.inheritedHostSkillNames,
+        disabledSkills: Array.isArray(skills.disabledSkills)
+          ? Array.from(
+              new Set(
+                skills.disabledSkills
+                  .map((name) => String(name || "").trim())
+                  .filter(Boolean),
+              ),
+            )
+          : [],
         extraDirs: Array.isArray(skills.extraDirs)
           ? Array.from(
               new Set(

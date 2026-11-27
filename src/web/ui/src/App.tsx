@@ -47,8 +47,28 @@ interface PublicSettings {
   };
   skills: {
     inheritHostCodexSkills: boolean;
+    inheritedHostSkillNames: string[];
+    disabledSkills: string[];
     extraDirs: string[];
   };
+}
+
+interface SkillsApiPayload {
+  workspaceSkillsDir: string;
+  hostCodexSkillsDir: string;
+  skills: Array<{
+    name: string;
+    description: string;
+    source: "workspace" | "extra" | "host";
+    sourceDir: string;
+    skillDir: string;
+    enabled: boolean;
+  }>;
+  hostSkills: Array<{
+    name: string;
+    description: string;
+    skillDir: string;
+  }>;
 }
 
 interface StatusPayload {
@@ -125,6 +145,8 @@ export const App: React.FC = () => {
     notes: "",
   });
   const [auditLogs, setAuditLogs] = useState<AuditEntry[]>([]);
+  const [skillsInfo, setSkillsInfo] = useState<SkillsApiPayload | null>(null);
+  const [newSkillDirInput, setNewSkillDirInput] = useState("");
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
   const [botTokenInput, setBotTokenInput] = useState("");
@@ -138,16 +160,18 @@ export const App: React.FC = () => {
 
   const loadAll = useCallback(async () => {
     try {
-      const [stRes, cfgRes, memRes, audRes] = await Promise.all([
+      const [stRes, cfgRes, memRes, audRes, skRes] = await Promise.all([
         fetch("/api/status").then((r) => r.json()),
         fetch("/api/settings").then((r) => r.json()),
         fetch("/api/memory").then((r) => r.json()),
         fetch("/api/audit?limit=80").then((r) => r.json()),
+        fetch("/api/skills").then((r) => r.json()),
       ]);
       if (stRes.ok) setStatus(stRes);
       if (cfgRes.ok) setSettings(cfgRes.settings);
       if (memRes.ok) setMemory(memRes.memory);
       if (audRes.ok) setAuditLogs(audRes.logs || []);
+      if (skRes.ok) setSkillsInfo(skRes);
     } catch (err) {
       setNotice({
         kind: "err",
@@ -320,6 +344,68 @@ export const App: React.FC = () => {
       setCustomMcpArgs("");
     },
     [customMcpArgs, customMcpCmd, customMcpId, saveSettingsPatch, settings],
+  );
+
+  const handleAddSkillExtraDir = useCallback(
+    async (e: React.FormEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      if (!settings || !newSkillDirInput.trim()) return;
+      const nextDirs = Array.from(
+        new Set([...settings.skills.extraDirs, newSkillDirInput.trim()]),
+      );
+      await saveSettingsPatch(
+        { skills: { extraDirs: nextDirs } },
+        "Đã thêm thư mục Skills mở rộng.",
+      );
+      setNewSkillDirInput("");
+    },
+    [newSkillDirInput, saveSettingsPatch, settings],
+  );
+
+  const handleRemoveSkillExtraDir = useCallback(
+    async (target: string) => {
+      if (!settings) return;
+      const nextDirs = settings.skills.extraDirs.filter((d) => d !== target);
+      await saveSettingsPatch(
+        { skills: { extraDirs: nextDirs } },
+        "Đã gỡ thư mục Skills mở rộng.",
+      );
+    },
+    [saveSettingsPatch, settings],
+  );
+
+  const handleToggleSkillEnabled = useCallback(
+    async (skillName: string, nextEnabled: boolean) => {
+      if (!settings) return;
+      const disabled = new Set(settings.skills.disabledSkills);
+      if (nextEnabled) {
+        disabled.delete(skillName);
+      } else {
+        disabled.add(skillName);
+      }
+      await saveSettingsPatch(
+        { skills: { disabledSkills: Array.from(disabled) } },
+        `Đã ${nextEnabled ? "bật" : "tắt"} skill "${skillName}".`,
+      );
+    },
+    [saveSettingsPatch, settings],
+  );
+
+  const handleToggleHostSkillInherit = useCallback(
+    async (skillName: string, checked: boolean) => {
+      if (!settings) return;
+      const inherited = new Set(settings.skills.inheritedHostSkillNames);
+      if (checked) {
+        inherited.add(skillName);
+      } else {
+        inherited.delete(skillName);
+      }
+      await saveSettingsPatch(
+        { skills: { inheritedHostSkillNames: Array.from(inherited) } },
+        `Đã ${checked ? "bật" : "tắt"} kế thừa host skill "${skillName}".`,
+      );
+    },
+    [saveSettingsPatch, settings],
   );
 
   const handleSaveMemory = useCallback(
@@ -716,8 +802,48 @@ export const App: React.FC = () => {
         {settings && (
           <div className={styles.panelInner}>
             <div className={styles.card}>
-              <h2>MCP Servers & Skills</h2>
-              <div className={styles.checkRow}>
+              <h2>Kho Skills riêng của Trợ lý</h2>
+              <p className={styles.muted}>
+                Thư mục Skill riêng (tự động nạp mọi thư mục con có <code>SKILL.md</code>):{" "}
+                <code className={styles.mono}>
+                  {skillsInfo?.workspaceSkillsDir || "~/CodexAssistant/skills"}
+                </code>
+              </p>
+
+              <form onSubmit={(e) => void handleAddSkillExtraDir(e)} className={styles.fieldRow}>
+                <input
+                  type="text"
+                  className={styles.input}
+                  value={newSkillDirInput}
+                  onChange={(e) => setNewSkillDirInput(e.target.value)}
+                  placeholder="Thêm thư mục chứa skills mở rộng (vd: ~/MyAssistantSkills)"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                />
+                <button type="submit" className={`${styles.btn} ${styles.btnPrimary}`}>
+                  Thêm thư mục Skill
+                </button>
+              </form>
+
+              {settings.skills.extraDirs.length > 0 && (
+                <div className={styles.list} style={{ marginTop: 10 }}>
+                  {settings.skills.extraDirs.map((dirPath) => (
+                    <div key={dirPath} className={styles.listItem}>
+                      <span className={styles.mono}>{dirPath}</span>
+                      <button
+                        type="button"
+                        className={styles.btn}
+                        onClick={() => void handleRemoveSkillExtraDir(dirPath)}
+                      >
+                        Gỡ
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className={styles.checkRow} style={{ marginTop: 14 }}>
                 <input
                   id="inherit-skills"
                   type="checkbox"
@@ -725,14 +851,76 @@ export const App: React.FC = () => {
                   onChange={(e) =>
                     void saveSettingsPatch(
                       { skills: { inheritHostCodexSkills: e.target.checked } },
-                      "Đã cập nhật cấu hình Skills.",
+                      "Đã cập nhật cấu hình kế thừa Skills.",
                     )
                   }
                 />
                 <label htmlFor="inherit-skills">
-                  Kế thừa skill sẵn có từ <code>~/.codex/skills</code> (bao gồm <b>gemini-image</b>)
+                  Kế thừa chọn lọc từ <code>~/.codex/skills</code> (chỉ đồng bộ các skill được đánh dấu bên dưới)
                 </label>
               </div>
+
+              {settings.skills.inheritHostCodexSkills && (skillsInfo?.hostSkills.length ?? 0) > 0 && (
+                <div className={styles.list} style={{ marginTop: 8 }}>
+                  {skillsInfo!.hostSkills.map((hostSkill) => {
+                    const selected = settings.skills.inheritedHostSkillNames.includes(hostSkill.name);
+                    return (
+                      <div key={hostSkill.name} className={styles.listItem}>
+                        <div>
+                          <div>
+                            <strong>{hostSkill.name}</strong>{" "}
+                            <span className={styles.badge}>host</span>
+                          </div>
+                          {hostSkill.description && (
+                            <div className={styles.muted}>{hostSkill.description}</div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className={`${styles.btn} ${selected ? styles.btnPrimary : ""}`}
+                          onClick={() => void handleToggleHostSkillInherit(hostSkill.name, !selected)}
+                        >
+                          {selected ? "Đang kế thừa" : "Không kế thừa"}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <h3 style={{ marginTop: 16 }}>Skills đang nạp vào Trợ lý</h3>
+              {(skillsInfo?.skills.length ?? 0) === 0 ? (
+                <p className={styles.muted}>
+                  Chưa có skill nào được nạp. Bạn có thể đặt thư mục skill vào{" "}
+                  <code>{skillsInfo?.workspaceSkillsDir || "~/CodexAssistant/skills"}</code>.
+                </p>
+              ) : (
+                <div className={styles.list}>
+                  {skillsInfo!.skills.map((skill) => (
+                    <div key={skill.name} className={styles.listItem}>
+                      <div>
+                        <div>
+                          <strong>{skill.name}</strong>{" "}
+                          <span className={styles.badge}>{skill.source}</span>
+                        </div>
+                        {skill.description && <div className={styles.muted}>{skill.description}</div>}
+                        <div className={styles.mono}>{skill.skillDir}</div>
+                      </div>
+                      <button
+                        type="button"
+                        className={`${styles.btn} ${skill.enabled ? styles.btnPrimary : ""}`}
+                        onClick={() => void handleToggleSkillEnabled(skill.name, !skill.enabled)}
+                      >
+                        {skill.enabled ? "Đang bật" : "Đang tắt"}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className={styles.card}>
+              <h2>MCP Servers</h2>
 
               <div className={styles.list}>
                 {settings.mcp.servers.map((srv) => (

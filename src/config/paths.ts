@@ -6,6 +6,7 @@ export interface AssistantPaths {
   dataDir: string;
   codexHomeDir: string;
   workspaceDir: string;
+  assistantSkillsDir: string;
   inboxDir: string;
   memoryDir: string;
   outputsDir: string;
@@ -51,6 +52,7 @@ export function resolveAssistantPaths(options: {
     dataDir,
     codexHomeDir: path.join(dataDir, "codex-home"),
     workspaceDir,
+    assistantSkillsDir: path.join(workspaceDir, "skills"),
     inboxDir: path.join(workspaceDir, "inbox"),
     memoryDir: path.join(workspaceDir, "memory"),
     outputsDir: path.join(workspaceDir, "outputs"),
