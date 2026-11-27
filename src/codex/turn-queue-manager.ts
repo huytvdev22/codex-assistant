@@ -316,6 +316,8 @@ export class TurnQueueManager {
       });
     }
 
+    const effectiveEffort = thread.reasoningEffort ?? settings.gateway.reasoningEffort;
+
     this.auditStore.log({
       kind: "turn.started",
       threadKey: thread.threadKey,
@@ -323,6 +325,7 @@ export class TurnQueueManager {
       summary: input.promptText.slice(0, 160),
       detail: {
         model,
+        effort: effectiveEffort,
         provider,
         images: input.localImages ?? [],
         skills: (input.skills ?? []).map((s) => s.name),
@@ -334,7 +337,7 @@ export class TurnQueueManager {
       input: userInputs,
       cwd: this.paths.workspaceDir,
       model,
-      effort: settings.gateway.reasoningEffort,
+      effort: effectiveEffort,
       approvalPolicy: TIERED_APPROVAL_POLICY,
       sandboxPolicy: buildAssistantSandboxPolicy(this.paths.workspaceDir),
     });

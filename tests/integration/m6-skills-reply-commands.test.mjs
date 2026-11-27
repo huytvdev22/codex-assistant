@@ -127,6 +127,7 @@ rl.on("line", (line) => {
     const text = inputs.find((i) => i.type === "text")?.text || "";
     const skillNames = inputs.filter((i) => i.type === "skill").map((i) => i.name);
     const imagePaths = inputs.filter((i) => i.type === "localImage").map((i) => i.path);
+    const effort = msg.params.effort || null;
     send({ id: msg.id, result: { turn: { id: turnId } } });
     if (text.includes("NEED_APPROVAL")) {
       send({
@@ -149,7 +150,7 @@ rl.on("line", (line) => {
           threadId,
           turnId,
           itemId: "msg_" + turnCounter,
-          delta: JSON.stringify({ text, skillNames, imageCount: imagePaths.length }),
+          delta: JSON.stringify({ text, skillNames, imageCount: imagePaths.length, effort }),
         },
       });
       send({
@@ -621,6 +622,107 @@ test("M6: Xóa thẻ duyệt sau khi phê duyệt (fallback 1 dòng) và gửi t
         .slice(beforeTurn)
         .some((c) => c.url.endsWith("/deleteMessage") && c.body.message_id === placeholderMsgId),
     );
+
+    // D. Lệnh /thinking: hiển thị nút theo catalog, chọn high -> /status & turn/start nhận high, chọn __default__ quay về medium.
+    await botService.handleUpdate({
+      update_id: 22,
+      message: {
+        message_id: 201,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 777, type: "supergroup", is_forum: true },
+        from: { id: 888 },
+        message_thread_id: 42,
+        is_topic_message: true,
+        text: "/thinking",
+      },
+    });
+    const thkMsg = calls.at(-1).body;
+    assert.ok(thkMsg.text.includes("Mức độ thinking") || thkMsg.text.includes("thinking"));
+    assert.deepEqual(
+      thkMsg.reply_markup.inline_keyboard[0].map((b) => b.callback_data),
+      ["thk:low", "thk:medium", "thk:high"],
+    );
+
+    await botService.handleUpdate({
+      update_id: 23,
+      callback_query: {
+        id: "cb_thk_high",
+        from: { id: 888 },
+        data: "thk:high",
+        message: { chat: { id: 777 }, message_thread_id: 42, is_topic_message: true, message_id: 202 },
+      },
+    });
+
+    await botService.handleUpdate({
+      update_id: 24,
+      message: {
+        message_id: 203,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 777, type: "supergroup", is_forum: true },
+        from: { id: 888 },
+        message_thread_id: 42,
+        is_topic_message: true,
+        text: "/status",
+      },
+    });
+    assert.ok(calls.at(-1).body.text.includes("high"));
+
+    const beforeHighTurn = calls.length;
+    await botService.handleUpdate({
+      update_id: 25,
+      message: {
+        message_id: 204,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 777, type: "supergroup", is_forum: true },
+        from: { id: 888 },
+        message_thread_id: 42,
+        is_topic_message: true,
+        text: "kiểm tra effort high",
+      },
+    });
+    const highTurnEdit = await waitFor(() =>
+      calls
+        .slice(beforeHighTurn)
+        .find((c) => c.url.endsWith("/editMessageText") && c.body.reply_markup?.inline_keyboard?.length === 0),
+    );
+    assert.equal(JSON.parse(highTurnEdit.body.text.replace(/\\/g, "")).effort, "high");
+
+    await botService.handleUpdate({
+      update_id: 26,
+      callback_query: {
+        id: "cb_thk_def",
+        from: { id: 888 },
+        data: "thk:__default__",
+        message: { chat: { id: 777 }, message_thread_id: 42, is_topic_message: true, message_id: 205 },
+      },
+    });
+    assert.equal(threadStore.getByKey("777:topic:42")?.reasoningEffort, null);
+
+    // E. Đổi /model cùng provider giữ nguyên codexThreadId; đổi khác provider tự reset codexThreadId.
+    threadStore.setCodexThreadId("777:topic:42", "thr_keep_1");
+    threadStore.setModelOverride("777:topic:42", "gemini/4-hydrogen");
+    await botService.handleUpdate({
+      update_id: 27,
+      callback_query: {
+        id: "cb_mdl_same",
+        from: { id: 888 },
+        data: "mdl:gemini/4-neon",
+        message: { chat: { id: 777 }, message_thread_id: 42, is_topic_message: true, message_id: 206 },
+      },
+    });
+    assert.equal(threadStore.getByKey("777:topic:42")?.codexThreadId, "thr_keep_1");
+
+    await botService.handleUpdate({
+      update_id: 28,
+      callback_query: {
+        id: "cb_mdl_cross",
+        from: { id: 888 },
+        data: "mdl:chatgpt/gpt-6.2",
+        message: { chat: { id: 777 }, message_thread_id: 42, is_topic_message: true, message_id: 207 },
+      },
+    });
+    assert.equal(threadStore.getByKey("777:topic:42")?.codexThreadId, null);
+    assert.ok(calls.at(-1).body.text.includes("provider khác"));
   } finally {
     await codexClient.stop();
     db.close();

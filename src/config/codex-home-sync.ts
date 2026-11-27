@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { ReasoningEffortLevel } from "../db/thread-store.js";
 import type { AssistantPaths } from "./paths.js";
 import { writePrivateFileAtomic, type AssistantSettings } from "./settings-store.js";
 
@@ -9,6 +10,10 @@ export interface CatalogModelInfo {
   description: string;
   provider: string;
   isM365: boolean;
+  supportedReasoningLevels: Array<{
+    effort: ReasoningEffortLevel;
+    description: string;
+  }>;
 }
 
 function tomlString(value: string): string {
@@ -56,6 +61,10 @@ export class CodexHomeSynchronizer {
           slug?: string;
           display_name?: string;
           description?: string;
+          supported_reasoning_levels?: Array<{
+            effort?: string;
+            description?: string;
+          }>;
         }>;
       };
       const models = Array.isArray(raw?.models) ? raw.models : [];
@@ -63,12 +72,24 @@ export class CodexHomeSynchronizer {
         .map((m) => {
           const slug = String(m.slug || "").trim();
           const provider = inferProviderFromSlug(slug);
+          const supportedReasoningLevels = Array.isArray(m.supported_reasoning_levels)
+            ? m.supported_reasoning_levels
+                .filter(
+                  (lvl): lvl is { effort: ReasoningEffortLevel; description?: string } =>
+                    lvl?.effort === "low" || lvl?.effort === "medium" || lvl?.effort === "high",
+                )
+                .map((lvl) => ({
+                  effort: lvl.effort,
+                  description: String(lvl.description || ""),
+                }))
+            : [];
           return {
             slug,
             displayName: String(m.display_name || slug),
             description: String(m.description || ""),
             provider,
             isM365: provider === "m365-copilot",
+            supportedReasoningLevels,
           };
         })
         .filter((m) => Boolean(m.slug) && (allowM365Copilot || !m.isM365));

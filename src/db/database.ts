@@ -68,6 +68,12 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs (id DESC);
     `,
   },
+  {
+    version: 2,
+    sql: `
+      ALTER TABLE threads ADD COLUMN reasoning_effort TEXT;
+    `,
+  },
 ];
 
 export class AssistantDatabase {

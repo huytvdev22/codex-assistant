@@ -1,11 +1,16 @@
 import telegramifyMarkdown from "telegramify-markdown";
 import type { v2 } from "../codex/protocol/index.js";
 import type { TurnQueueManager, TurnSkillInput } from "../codex/turn-queue-manager.js";
-import type { CodexHomeSynchronizer } from "../config/codex-home-sync.js";
+import { inferProviderFromSlug, type CodexHomeSynchronizer } from "../config/codex-home-sync.js";
 import type { SettingsStore } from "../config/settings-store.js";
 import type { AuditStore } from "../db/audit-store.js";
 import type { TelegramStateStore } from "../db/telegram-state-store.js";
-import { buildThreadKey, type ThreadStore } from "../db/thread-store.js";
+import {
+  buildThreadKey,
+  normalizeReasoningEffort,
+  type ReasoningEffortLevel,
+  type ThreadStore,
+} from "../db/thread-store.js";
 import type { GatewayHealthWatcher } from "../gateway/gateway-health-watcher.js";
 import type { MemoryLoader } from "../memory/memory-loader.js";
 import type { ApprovalPresenter } from "./approval-presenter.js";
@@ -209,6 +214,7 @@ export class TelegramBotService {
   private async registerCommands(botToken: string): Promise<void> {
     await this.apiClient.setMyCommands(botToken, [
       { command: "status", description: "Xem trạng thái trợ lý & lượt chạy" },
+      { command: "thinking", description: "Chọn mức độ thinking (low/medium/high)" },
       { command: "skills", description: "Xem & gắn skill cho tin kế tiếp" },
       { command: "mcp", description: "Trạng thái các MCP server" },
       { command: "memory", description: "Xem bộ nhớ trợ lý" },
@@ -441,20 +447,66 @@ export class TelegramBotService {
           ? Number(msg.message_thread_id)
           : null;
       const threadKey = buildThreadKey(chatId, topicId);
-      this.threadStore.getOrCreate(chatId, topicId);
+      const thread = this.threadStore.getOrCreate(chatId, topicId);
+      const prevModel = thread.modelOverride || this.homeSync.resolveEffectiveModel(settings);
+      const nextModel =
+        targetModel === "__default__" ? this.homeSync.resolveEffectiveModel(settings) : targetModel;
+      const switchedProvider =
+        Boolean(thread.codexThreadId) &&
+        inferProviderFromSlug(prevModel) !== inferProviderFromSlug(nextModel);
+
       this.threadStore.setModelOverride(threadKey, targetModel === "__default__" ? null : targetModel);
+      if (switchedProvider) {
+        this.threadStore.resetSession(threadKey);
+      }
+
       const display = targetModel === "__default__" ? "Mặc định hệ thống" : targetModel;
+      const note = switchedProvider ? "\n<i>(Đã tạo phiên mới do đổi sang provider khác)</i>" : "";
       await this.apiClient.answerCallbackQuery({
         botToken,
         callbackQueryId: cbId,
-        text: `Đã chọn model: ${display}`,
+        text: switchedProvider
+          ? `Đã chọn ${display} (tạo phiên mới cho provider mới)`
+          : `Đã chọn model: ${display}`,
       });
       if ((cb.message as { message_id?: number } | undefined)?.message_id) {
         await this.apiClient.editMessageText({
           botToken,
           chatId,
           messageId: Number((cb.message as { message_id: number }).message_id),
-          textHtml: `🧠 Đã đặt model cho luồng này: <b>${escapeTelegramHtml(display)}</b>`,
+          textHtml: `🧠 Đã đặt model cho luồng này: <b>${escapeTelegramHtml(display)}</b>${note}`,
+          replyMarkup: { inline_keyboard: [] },
+        });
+      }
+      return;
+    }
+
+    if (prefix === "thk") {
+      const targetEffort = data.slice("thk:".length);
+      const chatId = String(msg?.chat?.id || "");
+      const topicId =
+        msg?.is_topic_message && Number.isInteger(msg.message_thread_id)
+          ? Number(msg.message_thread_id)
+          : null;
+      const threadKey = buildThreadKey(chatId, topicId);
+      this.threadStore.getOrCreate(chatId, topicId);
+      const normalized: ReasoningEffortLevel | null =
+        targetEffort === "__default__" ? null : normalizeReasoningEffort(targetEffort);
+      this.threadStore.setReasoningEffort(threadKey, normalized);
+      const display = normalized
+        ? normalized
+        : `Mặc định hệ thống (${settings.gateway.reasoningEffort})`;
+      await this.apiClient.answerCallbackQuery({
+        botToken,
+        callbackQueryId: cbId,
+        text: `Đã đặt mức thinking: ${display}`,
+      });
+      if ((cb.message as { message_id?: number } | undefined)?.message_id) {
+        await this.apiClient.editMessageText({
+          botToken,
+          chatId,
+          messageId: Number((cb.message as { message_id: number }).message_id),
+          textHtml: `🧠 Đã đặt mức thinking cho luồng này: <b>${escapeTelegramHtml(display)}</b>`,
           replyMarkup: { inline_keyboard: [] },
         });
       }
@@ -770,6 +822,7 @@ export class TelegramBotService {
           "",
           "<b>Lệnh nhanh:</b>",
           "• /status — Xem trạng thái & lượt đang chạy",
+          "• /thinking — Chọn mức độ thinking (low/medium/high)",
           "• /skills — Xem & gắn skill cho tin nhắn kế tiếp (hoặc gõ <code>$tên-skill</code>)",
           "• /mcp — Trạng thái các MCP server",
           "• /memory — Xem bộ nhớ trợ lý (notes, profile, preferences)",
@@ -811,10 +864,13 @@ export class TelegramBotService {
     if (cmd === "/status") {
       const active = this.turnQueue.getActiveTurnsSnapshot();
       const currentModel = thread.modelOverride || this.homeSync.resolveEffectiveModel(settings);
+      const currentEffort = thread.reasoningEffort ?? settings.gateway.reasoningEffort;
+      const effortSuffix = thread.reasoningEffort ? "riêng cho luồng" : "mặc định hệ thống";
       const lines = [
         "📊 <b>Trạng thái Trợ lý</b>",
         `• Luồng: <code>${escapeTelegramHtml(thread.threadKey)}</code>`,
         `• Model hiện tại: <code>${escapeTelegramHtml(currentModel)}</code>`,
+        `• Mức thinking: <code>${escapeTelegramHtml(currentEffort)}</code> (${effortSuffix})`,
         `• Số lượt đang chạy: <b>${active.length}</b>`,
       ];
       for (const item of active) {
@@ -893,7 +949,63 @@ export class TelegramBotService {
       return true;
     }
 
+    if (cmd === "/thinking") {
+      await this.handleThinkingCommand(botToken, chatId, topicId, thread, settings);
+      return true;
+    }
+
     return false;
+  }
+
+  private async handleThinkingCommand(
+    botToken: string,
+    chatId: string,
+    topicId: number | null,
+    thread: ReturnType<ThreadStore["getOrCreate"]>,
+    settings: ReturnType<SettingsStore["getInternal"]>,
+  ): Promise<void> {
+    const currentModel = thread.modelOverride || this.homeSync.resolveEffectiveModel(settings);
+    const catalog = this.homeSync.readGatewayCatalog(settings.gateway.allowM365Copilot);
+    const modelMeta = catalog.find((m) => m.slug === currentModel);
+    const supportedLevels: ReasoningEffortLevel[] =
+      modelMeta && modelMeta.supportedReasoningLevels.length > 0
+        ? modelMeta.supportedReasoningLevels.map((l) => l.effort)
+        : ["low", "medium", "high"];
+
+    const labelMap: Record<ReasoningEffortLevel, string> = {
+      low: "⚡ Thấp (low)",
+      medium: "⚖️ Trung bình (medium)",
+      high: "🧠 Cao (high)",
+    };
+
+    const currentEffort = thread.reasoningEffort ?? settings.gateway.reasoningEffort;
+    const modeNote = thread.reasoningEffort ? "riêng cho luồng" : "mặc định hệ thống";
+    const levelButtons = supportedLevels.map((lvl) => ({
+      text: thread.reasoningEffort === lvl ? `✓ ${labelMap[lvl]}` : labelMap[lvl],
+      callback_data: `thk:${lvl}`,
+    }));
+
+    await this.apiClient.sendMessage({
+      botToken,
+      chatId,
+      topicId,
+      textHtml: [
+        "🧠 <b>Chọn mức độ thinking cho luồng này:</b>",
+        `• Model: <code>${escapeTelegramHtml(currentModel)}</code>`,
+        `• Đang dùng: <b>${escapeTelegramHtml(currentEffort)}</b> (${modeNote})`,
+      ].join("\n"),
+      replyMarkup: {
+        inline_keyboard: [
+          levelButtons,
+          [
+            {
+              text: `🔄 Mặc định hệ thống (${settings.gateway.reasoningEffort})`,
+              callback_data: "thk:__default__",
+            },
+          ],
+        ],
+      },
+    });
   }
 
   private async handleSkillsCommand(

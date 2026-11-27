@@ -1,6 +1,16 @@
 import crypto from "node:crypto";
 import type Database from "better-sqlite3";
 
+export type ReasoningEffortLevel = "low" | "medium" | "high";
+
+export function normalizeReasoningEffort(raw: unknown): ReasoningEffortLevel | null {
+  const val = String(raw || "").trim().toLowerCase();
+  if (val === "low" || val === "medium" || val === "high") {
+    return val;
+  }
+  return null;
+}
+
 export interface ThreadRecord {
   threadKey: string;
   chatId: string;
@@ -9,6 +19,7 @@ export interface ThreadRecord {
   codexThreadId: string | null;
   threadToken: string;
   modelOverride: string | null;
+  reasoningEffort: ReasoningEffortLevel | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -21,6 +32,7 @@ interface RawThreadRow {
   codex_thread_id: string | null;
   thread_token: string;
   model_override: string | null;
+  reasoning_effort: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -46,6 +58,7 @@ function mapRow(row: RawThreadRow | undefined): ThreadRecord | null {
     codexThreadId: row.codex_thread_id || null,
     threadToken: row.thread_token,
     modelOverride: row.model_override || null,
+    reasoningEffort: normalizeReasoningEffort(row.reasoning_effort),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -117,6 +130,14 @@ export class ThreadStore {
     this.db
       .prepare("UPDATE threads SET model_override = ?, updated_at = ? WHERE thread_key = ?")
       .run(model ? model.trim() : null, now, threadKey);
+    return this.getByKey(threadKey);
+  }
+
+  setReasoningEffort(threadKey: string, effort: ReasoningEffortLevel | null): ThreadRecord | null {
+    const now = new Date().toISOString();
+    this.db
+      .prepare("UPDATE threads SET reasoning_effort = ?, updated_at = ? WHERE thread_key = ?")
+      .run(effort ? normalizeReasoningEffort(effort) : null, now, threadKey);
     return this.getByKey(threadKey);
   }
 
