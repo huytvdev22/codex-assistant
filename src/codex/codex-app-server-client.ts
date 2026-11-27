@@ -256,6 +256,7 @@ export class CodexAppServerClient extends EventEmitter {
 
   respondToServerRequest(id: JsonRpcId, result: unknown): void {
     this.writeFrame({ jsonrpc: "2.0", id, result });
+    this.emit("serverRequestResolved", { id });
   }
 
   respondErrorToServerRequest(id: JsonRpcId, message: string, code = -32000): void {
@@ -264,6 +265,7 @@ export class CodexAppServerClient extends EventEmitter {
       id,
       error: { code, message },
     });
+    this.emit("serverRequestResolved", { id });
   }
 
   async startThread(params: {

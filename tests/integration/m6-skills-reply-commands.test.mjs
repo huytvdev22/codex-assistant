@@ -383,7 +383,7 @@ test("M6: /skills, chọn skill 1 lần, $skill, reply context (quote + tệp + 
         .slice(beforeTurn1)
         .find((c) => c.url.endsWith("/sendRichMessage") && c.body.rich_message?.markdown),
     );
-    const turn1Payload = JSON.parse(turn1Rich.body.rich_message.markdown);
+    const turn1Payload = JSON.parse(turn1Rich.body.rich_message.markdown.split("\n\n---\n")[0]);
     assert.deepEqual(turn1Payload.skillNames, ["gemini-image"]);
     assert.equal(turn1Payload.text, "vẽ con mèo");
 
@@ -408,7 +408,7 @@ test("M6: /skills, chọn skill 1 lần, $skill, reply context (quote + tệp + 
         .slice(beforeTurn2)
         .find((c) => c.url.endsWith("/sendRichMessage") && c.body.rich_message?.markdown),
     );
-    const turn2Payload = JSON.parse(turn2Rich.body.rich_message.markdown);
+    const turn2Payload = JSON.parse(turn2Rich.body.rich_message.markdown.split("\n\n---\n")[0]);
     assert.deepEqual(turn2Payload.skillNames, ["openai-docs"]);
     assert.equal(turn2Payload.imageCount, 1);
     assert.ok(turn2Payload.text.includes("đoạn quote được bôi chọn"));
@@ -897,7 +897,9 @@ test("M6: Xóa thẻ duyệt sau khi phê duyệt (fallback 1 dòng) và gửi t
         ),
     );
     assert.ok(highTurnSend.url.endsWith("/sendRichMessage"));
-    assert.equal(JSON.parse(highTurnSend.body.rich_message.markdown).effort, "high");
+    assert.equal(JSON.parse(highTurnSend.body.rich_message.markdown.split("\n\n---\n")[0]).effort, "high");
+    assert.ok(highTurnSend.body.rich_message.markdown.includes("🧠 `high`"));
+    assert.ok(highTurnSend.body.rich_message.markdown.includes("⏱ Worked "));
 
     await botService.handleUpdate({
       update_id: 26,

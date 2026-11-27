@@ -11,6 +11,7 @@ import { AuditStore } from "./db/audit-store.js";
 import { AssistantDatabase } from "./db/database.js";
 import { TelegramStateStore } from "./db/telegram-state-store.js";
 import { ThreadStore } from "./db/thread-store.js";
+import { TurnLogStore } from "./db/turn-log-store.js";
 import { GatewayHealthWatcher } from "./gateway/gateway-health-watcher.js";
 import { MemoryLoader } from "./memory/memory-loader.js";
 import { PathPolicy } from "./security/path-policy.js";
@@ -30,6 +31,7 @@ export class AssistantDaemon {
   public readonly approvalStore: ApprovalStore;
   public readonly telegramStateStore: TelegramStateStore;
   public readonly auditStore: AuditStore;
+  public readonly turnLogStore: TurnLogStore;
   public readonly memoryLoader: MemoryLoader;
   public readonly pathPolicy: PathPolicy;
   public readonly adminServer: AdminServer;
@@ -50,6 +52,7 @@ export class AssistantDaemon {
     this.approvalStore = new ApprovalStore(this.database.db);
     this.telegramStateStore = new TelegramStateStore(this.database.db);
     this.auditStore = new AuditStore(this.database.db);
+    this.turnLogStore = new TurnLogStore(this.database.db);
     this.memoryLoader = new MemoryLoader(paths);
     this.memoryLoader.ensureWorkspaceScaffold();
 
@@ -142,6 +145,7 @@ export class AssistantDaemon {
 
     this.telegramBot.setMemoryLoader(this.memoryLoader);
     this.telegramBot.setGatewayWatcher(this.gatewayWatcher);
+    this.telegramBot.setTurnLogStore(this.turnLogStore);
   }
 
   async start(): Promise<void> {

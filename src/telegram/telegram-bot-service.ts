@@ -5,6 +5,7 @@ import { inferProviderFromSlug, type CodexHomeSynchronizer } from "../config/cod
 import type { SettingsStore } from "../config/settings-store.js";
 import type { AuditStore } from "../db/audit-store.js";
 import type { TelegramStateStore } from "../db/telegram-state-store.js";
+import type { TurnLogRecord, TurnLogStore } from "../db/turn-log-store.js";
 import {
   buildThreadKey,
   normalizeReasoningEffort,
@@ -16,6 +17,17 @@ import type { MemoryLoader } from "../memory/memory-loader.js";
 import type { ApprovalPresenter } from "./approval-presenter.js";
 import type { InboxDownloader } from "./inbox-downloader.js";
 import { escapeTelegramHtml, type TelegramApiClient } from "./telegram-api-client.js";
+import {
+  buildTurnReplyMarkup,
+  formatLiveProgressHtml,
+  formatLiveProgressMarkdown,
+  formatTurnFooterHtml,
+  formatTurnFooterMarkdown,
+  formatTurnFooterPlain,
+  renderTurnErrorCardHtml,
+  renderTurnLogCardHtml,
+  type TurnFooterMeta,
+} from "./turn-activity-presenter.js";
 
 const BACKOFF_MS = [2000, 5000, 15000, 30000];
 const DM_DRAFT_PROGRESS_THROTTLE_MS = 700;
@@ -194,6 +206,9 @@ export class TelegramBotService {
   private consecutiveErrors = 0;
   private memoryLoader: MemoryLoader | null = null;
   private gatewayWatcher: GatewayHealthWatcher | null = null;
+  private turnLogStore: TurnLogStore | null = null;
+  private readonly memoryTurnLogs = new Map<number, TurnLogRecord>();
+  private nextMemoryLogId = 1;
   private readonly pendingSkillByThread = new Map<
     string,
     { name: string; path: string; expiresAt: number }
@@ -242,6 +257,47 @@ export class TelegramBotService {
 
   setGatewayWatcher(watcher: GatewayHealthWatcher): void {
     this.gatewayWatcher = watcher;
+  }
+
+  setTurnLogStore(store: TurnLogStore): void {
+    this.turnLogStore = store;
+  }
+
+  private saveTurnLogRecord(input: {
+    turnId: string;
+    threadKey: string;
+    model: string;
+    reasoningEffort: string;
+    status: string;
+    workedMs: number;
+    approvalWaitMs: number;
+    activities: import("../codex/turn-activity.js").TurnActivityItem[];
+  }): TurnLogRecord | null {
+    if (!input.turnId) return null;
+    if (this.turnLogStore) {
+      return this.turnLogStore.save(input);
+    }
+    const id = this.nextMemoryLogId++;
+    const record: TurnLogRecord = {
+      id,
+      ...input,
+      createdAt: new Date().toISOString(),
+    };
+    this.memoryTurnLogs.set(id, record);
+    if (this.memoryTurnLogs.size > 100) {
+      const oldestKey = this.memoryTurnLogs.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.memoryTurnLogs.delete(oldestKey);
+      }
+    }
+    return record;
+  }
+
+  private getTurnLogRecord(id: number): TurnLogRecord | null {
+    if (this.turnLogStore) {
+      return this.turnLogStore.getById(id);
+    }
+    return this.memoryTurnLogs.get(id) ?? null;
   }
 
   getStatus(): TelegramPollingStatus {
@@ -673,6 +729,75 @@ export class TelegramBotService {
           replyMarkup: view.replyMarkup,
         });
       }
+      return;
+    }
+
+    if (prefix === "lg") {
+      const { chatId, topicId, messageId } = extractChatContext(msg as Record<string, unknown> | undefined);
+      const logId = Number(token);
+      if (!chatId || !Number.isInteger(logId) || logId <= 0) {
+        await this.apiClient.answerCallbackQuery({
+          botToken,
+          callbackQueryId: cbId,
+          text: "Nhật ký không hợp lệ.",
+        });
+        return;
+      }
+
+      if (action === "close") {
+        await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
+        if (messageId) {
+          const delRes = await this.apiClient
+            .deleteMessage({ botToken, chatId, messageId })
+            .catch(() => ({ ok: false }));
+          if (!delRes.ok) {
+            await this.apiClient.editMessageText({
+              botToken,
+              chatId,
+              messageId,
+              textHtml: "<i>Đã đóng nhật ký.</i>",
+              replyMarkup: { inline_keyboard: [] },
+            });
+          }
+        }
+        return;
+      }
+
+      const record = this.getTurnLogRecord(logId);
+      if (!record) {
+        await this.apiClient.answerCallbackQuery({
+          botToken,
+          callbackQueryId: cbId,
+          text: "Nhật ký lượt này không còn khả dụng.",
+        });
+        return;
+      }
+
+      await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
+      const view =
+        action === "err" || action === "ecard"
+          ? renderTurnErrorCardHtml(record)
+          : renderTurnLogCardHtml(record);
+
+      if ((action === "scard" || action === "ecard") && messageId) {
+        await this.apiClient.editMessageText({
+          botToken,
+          chatId,
+          messageId,
+          textHtml: view.textHtml,
+          replyMarkup: view.replyMarkup,
+        });
+        return;
+      }
+
+      await this.apiClient.sendMessage({
+        botToken,
+        chatId,
+        topicId,
+        replyToMessageId: messageId,
+        textHtml: view.textHtml,
+        replyMarkup: view.replyMarkup,
+      });
       return;
     }
 
@@ -1839,45 +1964,13 @@ export class TelegramBotService {
         .catch(() => {});
     };
 
-    const formatDraftMarkdown = (evt: {
-      statusLine?: string;
-      text?: string;
-      isExecutingTool?: boolean;
-    }): string => {
-      const status = evt.statusLine || "Đang xử lý...";
-      if (evt.isExecutingTool) {
-        return `⚙️ *${status.replace(/[*_`]/g, "")}*`.slice(0, DM_DRAFT_PREVIEW_MAX_CHARS);
-      }
-      const rawText = String(evt.text || "").trim();
-      if (rawText) {
-        const visible =
-          rawText.length > DM_DRAFT_PREVIEW_MAX_CHARS
-            ? `...\n\n${rawText.slice(-(DM_DRAFT_PREVIEW_MAX_CHARS - 8))}`
-            : rawText;
-        return `${visible} ▌`.slice(0, DM_DRAFT_PREVIEW_MAX_CHARS + 4);
-      }
-      return `🤖 *${status.replace(/[*_`]/g, "")}*`.slice(0, DM_DRAFT_PREVIEW_MAX_CHARS);
-    };
+    const formatDraftMarkdown = (
+      evt: import("../codex/turn-queue-manager.js").TurnProgressEvent,
+    ): string => formatLiveProgressMarkdown(evt, DM_DRAFT_PREVIEW_MAX_CHARS);
 
-    const formatStreamingHtml = (evt: {
-      statusLine?: string;
-      text?: string;
-      isExecutingTool?: boolean;
-    }): string => {
-      const status = evt.statusLine || "Đang xử lý...";
-      if (evt.isExecutingTool) {
-        return `⚙️ <i>${escapeTelegramHtml(status)}</i>`.slice(0, 4000);
-      }
-      const rawText = String(evt.text || "").trim();
-      if (rawText) {
-        const visible =
-          rawText.length > STREAM_PREVIEW_MAX_CHARS
-            ? `...\n${rawText.slice(-(STREAM_PREVIEW_MAX_CHARS - 8))}`
-            : rawText;
-        return `${escapeTelegramHtml(visible)} ▌`.slice(0, 4000);
-      }
-      return `🤖 <i>${escapeTelegramHtml(status)}</i>`.slice(0, 4000);
-    };
+    const formatStreamingHtml = (
+      evt: import("../codex/turn-queue-manager.js").TurnProgressEvent,
+    ): string => formatLiveProgressHtml(evt, STREAM_PREVIEW_MAX_CHARS);
 
     const draftKeepAliveTimer = useDraft
       ? setInterval(() => {
@@ -1918,6 +2011,7 @@ export class TelegramBotService {
         textHtml: string;
         parseMode?: "HTML" | "MarkdownV2";
         fallbackPlainText?: string;
+        replyMarkup?: unknown;
       },
     ): Promise<void> => {
       if (targetId) {
@@ -1928,7 +2022,7 @@ export class TelegramBotService {
           textHtml: options.textHtml,
           parseMode: options.parseMode,
           fallbackPlainText: options.fallbackPlainText,
-          replyMarkup: { inline_keyboard: [] },
+          replyMarkup: options.replyMarkup ?? { inline_keyboard: [] },
         });
       } else {
         await this.apiClient.sendMessage({
@@ -1939,35 +2033,56 @@ export class TelegramBotService {
           textHtml: options.textHtml,
           parseMode: options.parseMode,
           fallbackPlainText: options.fallbackPlainText,
+          ...(options.replyMarkup !== undefined ? { replyMarkup: options.replyMarkup } : {}),
         });
       }
     };
 
-    const deliverLegacyBody = async (finalBody: string): Promise<void> => {
+    const deliverLegacyBody = async (
+      finalBody: string,
+      footerMeta?: TurnFooterMeta,
+      finalReplyMarkup?: unknown,
+    ): Promise<void> => {
       const targetId = await this.resolvePlaceholderForFinal(
         params.botToken,
         params.chatId,
         thread.threadKey,
         placeholderId,
       );
+      const mdWithFooter = footerMeta
+        ? `${finalBody}\n\n${formatTurnFooterMarkdown(footerMeta)}`
+        : finalBody;
+      const plainWithFooter = footerMeta
+        ? `${finalBody}\n\n${formatTurnFooterPlain(footerMeta)}`
+        : finalBody;
+      const htmlWithFooter = footerMeta
+        ? `${escapeTelegramHtml(finalBody)}\n\n${formatTurnFooterHtml(footerMeta)}`
+        : escapeTelegramHtml(finalBody);
+
       const convertedMdV2 =
-        finalBody.length <= LONG_MESSAGE_THRESHOLD
-          ? convertMarkdownToTelegramV2(finalBody)
+        mdWithFooter.length <= LONG_MESSAGE_THRESHOLD
+          ? convertMarkdownToTelegramV2(mdWithFooter)
           : null;
 
-      if (finalBody.length <= LONG_MESSAGE_THRESHOLD && convertedMdV2 && convertedMdV2.length <= 4096) {
+      if (mdWithFooter.length <= LONG_MESSAGE_THRESHOLD && convertedMdV2 && convertedMdV2.length <= 4096) {
         await deliverLegacyFinalText(targetId, {
           textHtml: convertedMdV2,
           parseMode: "MarkdownV2",
-          fallbackPlainText: finalBody,
+          fallbackPlainText: plainWithFooter,
+          replyMarkup: finalReplyMarkup,
         });
-      } else if (finalBody.length <= LONG_MESSAGE_THRESHOLD) {
+      } else if (htmlWithFooter.length <= LONG_MESSAGE_THRESHOLD) {
         await deliverLegacyFinalText(targetId, {
-          textHtml: escapeTelegramHtml(finalBody),
+          textHtml: htmlWithFooter,
+          replyMarkup: finalReplyMarkup,
         });
       } else {
-        const excerpt = `${escapeTelegramHtml(finalBody.slice(0, 1500))}...\n\n📄 <i>Nội dung đầy đủ được đính kèm bên dưới.</i>`;
-        await deliverLegacyFinalText(targetId, { textHtml: excerpt });
+        const footerHtml = footerMeta ? `\n\n${formatTurnFooterHtml(footerMeta)}` : "";
+        const excerpt = `${escapeTelegramHtml(finalBody.slice(0, 1500))}...\n\n📄 <i>Nội dung đầy đủ được đính kèm bên dưới.</i>${footerHtml}`;
+        await deliverLegacyFinalText(targetId, {
+          textHtml: excerpt,
+          replyMarkup: finalReplyMarkup,
+        });
         await this.apiClient.sendDocumentBuffer({
           botToken: params.botToken,
           chatId: params.chatId,
@@ -2029,13 +2144,37 @@ export class TelegramBotService {
             ? `⏹ Đã dừng theo yêu cầu.${result.finalText ? `\n\n${result.finalText}` : ""}`
             : `❌ Lỗi: ${result.error || "Không xác định"}`;
 
-      if (finalBody.length <= RICH_MESSAGE_MAX_CHARS) {
+      const footerMeta: TurnFooterMeta = {
+        model: result.model,
+        reasoningEffort: result.reasoningEffort,
+        workedMs: result.workedMs,
+        approvalWaitMs: result.approvalWaitMs,
+      };
+      const footerMarkdown = formatTurnFooterMarkdown(footerMeta);
+      const savedLog =
+        result.activities.length > 0
+          ? this.saveTurnLogRecord({
+              turnId: result.turnId || `turn_${Date.now()}`,
+              threadKey: thread.threadKey,
+              model: result.model,
+              reasoningEffort: result.reasoningEffort,
+              status: result.status,
+              workedMs: result.workedMs,
+              approvalWaitMs: result.approvalWaitMs,
+              activities: result.activities,
+            })
+          : null;
+      const finalReplyMarkup = buildTurnReplyMarkup(savedLog?.id ?? null, result.activities);
+      const finalRichBody = `${finalBody}\n\n${footerMarkdown}`;
+
+      if (finalRichBody.length <= RICH_MESSAGE_MAX_CHARS) {
         const richRes = await this.apiClient.sendRichMessage({
           botToken: params.botToken,
           chatId: params.chatId,
           topicId: params.topicId,
           replyToMessageId: params.replyToMessageId,
-          richMessage: { markdown: finalBody },
+          richMessage: { markdown: finalRichBody },
+          ...(finalReplyMarkup ? { replyMarkup: finalReplyMarkup } : {}),
         });
         if (richRes.ok) {
           await this.resolvePlaceholderForFinal(
@@ -2046,16 +2185,17 @@ export class TelegramBotService {
             true,
           );
         } else {
-          await deliverLegacyBody(finalBody);
+          await deliverLegacyBody(finalBody, footerMeta, finalReplyMarkup);
         }
       } else {
-        const richExcerpt = `${finalBody.slice(0, 1500)}...\n\n📄 *Nội dung đầy đủ được đính kèm bên dưới.*`;
+        const richExcerpt = `${finalBody.slice(0, 1500)}...\n\n📄 *Nội dung đầy đủ được đính kèm bên dưới.*\n\n${footerMarkdown}`;
         const richRes = await this.apiClient.sendRichMessage({
           botToken: params.botToken,
           chatId: params.chatId,
           topicId: params.topicId,
           replyToMessageId: params.replyToMessageId,
           richMessage: { markdown: richExcerpt },
+          ...(finalReplyMarkup ? { replyMarkup: finalReplyMarkup } : {}),
         });
         if (richRes.ok) {
           await this.resolvePlaceholderForFinal(
@@ -2072,8 +2212,11 @@ export class TelegramBotService {
             thread.threadKey,
             placeholderId,
           );
-          const excerptHtml = `${escapeTelegramHtml(finalBody.slice(0, 1500))}...\n\n📄 <i>Nội dung đầy đủ được đính kèm bên dưới.</i>`;
-          await deliverLegacyFinalText(targetId, { textHtml: excerptHtml });
+          const excerptHtml = `${escapeTelegramHtml(finalBody.slice(0, 1500))}...\n\n📄 <i>Nội dung đầy đủ được đính kèm bên dưới.</i>\n\n${formatTurnFooterHtml(footerMeta)}`;
+          await deliverLegacyFinalText(targetId, {
+            textHtml: excerptHtml,
+            replyMarkup: finalReplyMarkup,
+          });
         }
         await this.apiClient.sendDocumentBuffer({
           botToken: params.botToken,

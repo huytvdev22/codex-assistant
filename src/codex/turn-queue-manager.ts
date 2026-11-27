@@ -11,6 +11,14 @@ import type {
   IncomingServerRequest,
 } from "./codex-app-server-client.js";
 import type { v2 } from "./protocol/index.js";
+import {
+  buildCommandActivityDescriptor,
+  buildFileChangeActivityDescriptor,
+  sanitizeActivityText,
+  trimErrorOutputTail,
+  truncateActivityText,
+  type TurnActivityItem,
+} from "./turn-activity.js";
 
 export interface TurnProgressEvent {
   type: "started" | "status" | "delta" | "completed" | "failed" | "interrupted";
@@ -20,6 +28,11 @@ export interface TurnProgressEvent {
   error?: string;
   turnId?: string;
   codexThreadId?: string;
+  model?: string;
+  reasoningEffort?: string;
+  startedAtMs?: number;
+  approvalWaitMs?: number;
+  activities?: TurnActivityItem[];
 }
 
 export interface TurnExecutionResult {
@@ -29,6 +42,10 @@ export interface TurnExecutionResult {
   codexThreadId: string;
   turnId: string;
   model: string;
+  reasoningEffort: string;
+  workedMs: number;
+  approvalWaitMs: number;
+  activities: TurnActivityItem[];
 }
 
 export interface TurnSkillInput {
@@ -51,7 +68,13 @@ interface ActiveTurnState {
   codexThreadId: string;
   turnId: string;
   model: string;
+  reasoningEffort: string;
   provider: string;
+  startedAtMs: number;
+  approvalWaitMs: number;
+  pendingRequestIds: Set<string>;
+  activities: TurnActivityItem[];
+  activityIndexById: Map<string, number>;
   textBuffer: string;
   statusLine: string;
   onProgress?: (event: TurnProgressEvent) => void | Promise<void>;
@@ -84,6 +107,10 @@ export class TurnQueueManager {
   private readonly activeByCodexKey = new Map<string, ActiveTurnState>();
   private readonly activeByThreadKey = new Map<string, ActiveTurnState>();
   private readonly codexThreadToKey = new Map<string, string>();
+  private readonly pendingRequestToTurn = new Map<
+    string,
+    { codexKey: string; startedAt: number }
+  >();
   private serverRequestHandler:
     | ((req: IncomingServerRequest, thread: ThreadRecord | null) => void | Promise<void>)
     | null = null;
@@ -104,16 +131,17 @@ export class TurnQueueManager {
     this.client.on("serverRequest", (req: IncomingServerRequest) => {
       this.handleCodexServerRequest(req);
     });
+    this.client.on("serverRequestResolved", (ev: { id: unknown }) => {
+      this.resolvePendingRequestWait(ev?.id);
+    });
     this.client.on("exit", () => {
       this.codexThreadToKey.clear();
+      this.pendingRequestToTurn.clear();
       for (const active of Array.from(this.activeByThreadKey.values())) {
         this.finishActiveTurn(active, {
           status: "failed",
           finalText: active.textBuffer,
           error: "Tiến trình codex app-server đã dừng đột ngột.",
-          codexThreadId: active.codexThreadId,
-          turnId: active.turnId,
-          model: active.model,
         });
       }
     });
@@ -236,6 +264,10 @@ export class TurnQueueManager {
           codexThreadId: thread.codexThreadId ?? "",
           turnId: "",
           model: targetModel,
+          reasoningEffort: thread.reasoningEffort ?? settings.gateway.reasoningEffort,
+          workedMs: 0,
+          approvalWaitMs: 0,
+          activities: [],
         };
       }
 
@@ -383,7 +415,13 @@ export class TurnQueueManager {
         codexThreadId: codexThreadId!,
         turnId,
         model,
+        reasoningEffort: effectiveEffort,
         provider,
+        startedAtMs: Date.now(),
+        approvalWaitMs: 0,
+        pendingRequestIds: new Set(),
+        activities: [],
+        activityIndexById: new Map(),
         textBuffer: "",
         statusLine: "Đang suy nghĩ...",
         onProgress: input.onProgress,
@@ -397,14 +435,73 @@ export class TurnQueueManager {
           type: "started",
           turnId,
           codexThreadId: codexThreadId!,
+          model: state.model,
+          reasoningEffort: state.reasoningEffort,
+          startedAtMs: state.startedAtMs,
+          approvalWaitMs: state.approvalWaitMs,
+          activities: [],
           statusLine: state.statusLine,
         }),
       ).catch(() => {});
     });
   }
 
+  private emitProgress(
+    active: ActiveTurnState,
+    type: TurnProgressEvent["type"],
+    isExecutingTool: boolean,
+  ): void {
+    Promise.resolve(
+      active.onProgress?.({
+        type,
+        statusLine: active.statusLine,
+        isExecutingTool,
+        text: active.textBuffer,
+        turnId: active.turnId,
+        codexThreadId: active.codexThreadId,
+        model: active.model,
+        reasoningEffort: active.reasoningEffort,
+        startedAtMs: active.startedAtMs,
+        approvalWaitMs: active.approvalWaitMs,
+        activities: active.activities.map((item) => ({ ...item })),
+      }),
+    ).catch(() => {});
+  }
+
+  private upsertActivity(active: ActiveTurnState, next: TurnActivityItem): void {
+    const existingIdx = active.activityIndexById.get(next.id);
+    if (existingIdx !== undefined) {
+      const prev = active.activities[existingIdx];
+      active.activities[existingIdx] = {
+        ...prev,
+        ...next,
+        label: next.label || prev.label,
+      };
+      return;
+    }
+    active.activityIndexById.set(next.id, active.activities.length);
+    active.activities.push(next);
+  }
+
+  private resolvePendingRequestWait(requestId: unknown): void {
+    if (requestId === undefined || requestId === null) return;
+    const key = String(requestId);
+    const entry = this.pendingRequestToTurn.get(key);
+    if (!entry) return;
+    this.pendingRequestToTurn.delete(key);
+    const active = this.activeByCodexKey.get(entry.codexKey);
+    if (!active) return;
+    active.pendingRequestIds.delete(key);
+    active.approvalWaitMs += Math.max(0, Date.now() - entry.startedAt);
+  }
+
   private handleCodexNotification(notif: IncomingServerNotification): void {
     const params = notif.params;
+    if (notif.method === "serverRequest/resolved") {
+      this.resolvePendingRequestWait(params.requestId);
+      return;
+    }
+
     const threadId = typeof params.threadId === "string" ? params.threadId : "";
     const turnId =
       typeof params.turnId === "string"
@@ -417,59 +514,198 @@ export class TurnQueueManager {
     const active = this.activeByCodexKey.get(`${threadId}:${turnId}`);
     if (!active) return;
 
+    if (notif.method === "model/rerouted") {
+      const toModel = typeof params.toModel === "string" ? params.toModel.trim() : "";
+      if (toModel) {
+        active.model = toModel;
+      }
+      return;
+    }
+
     if (notif.method === "item/agentMessage/delta") {
       const delta = typeof params.delta === "string" ? params.delta : "";
       if (delta) {
         active.textBuffer += delta;
         active.statusLine = "Đang trả lời...";
-        Promise.resolve(
-          active.onProgress?.({
-            type: "delta",
-            text: active.textBuffer,
-            statusLine: active.statusLine,
-            isExecutingTool: false,
-            turnId,
-            codexThreadId: threadId,
-          }),
-        ).catch(() => {});
+        this.emitProgress(active, "delta", false);
       }
       return;
     }
 
     if (notif.method === "item/started") {
-      const item = params.item as { type?: string; command?: string; tool?: string; server?: string } | undefined;
+      const item = params.item as
+        | {
+            id?: string;
+            type?: string;
+            command?: string;
+            commandActions?: v2.CommandAction[];
+            changes?: Array<{ path?: string }>;
+            tool?: string;
+            server?: string;
+            query?: string;
+          }
+        | undefined;
+      const itemId = typeof item?.id === "string" && item.id ? item.id : `item_${active.activities.length + 1}`;
       let isExecutingTool = false;
+
       if (item?.type === "agentMessage") {
         // Bắt đầu agentMessage mới (ví dụ sau bước gọi tool): xóa buffer cũ tránh ghép dính commentary + final answer.
         active.textBuffer = "";
         active.statusLine = "Đang trả lời...";
       } else if (item?.type === "commandExecution") {
         isExecutingTool = true;
-        active.statusLine = `Chạy lệnh: ${String(item.command || "").slice(0, 60)}`;
+        const desc = buildCommandActivityDescriptor(
+          { command: item.command, commandActions: item.commandActions },
+          this.paths.workspaceDir,
+        );
+        this.upsertActivity(active, {
+          id: itemId,
+          kind: desc.kind,
+          status: "running",
+          label: desc.label,
+          rawCommand: desc.rawCommand,
+        });
+        active.statusLine = desc.label;
       } else if (item?.type === "fileChange") {
         isExecutingTool = true;
-        active.statusLine = "Đang chỉnh sửa tệp...";
+        const desc = buildFileChangeActivityDescriptor(item.changes, this.paths.workspaceDir);
+        this.upsertActivity(active, {
+          id: itemId,
+          kind: "fileChange",
+          status: "running",
+          label: desc.label,
+          ...(desc.detail ? { detail: desc.detail } : {}),
+        });
+        active.statusLine = desc.label;
       } else if (item?.type === "mcpToolCall") {
         isExecutingTool = true;
-        active.statusLine = `Gọi MCP: ${item.server || ""}/${item.tool || ""}`;
+        const label = `🔌 MCP ${item.server || ""}/${item.tool || ""}`.trim();
+        this.upsertActivity(active, {
+          id: itemId,
+          kind: "mcp",
+          status: "running",
+          label,
+          detail: `${item.server || ""}/${item.tool || ""}`,
+        });
+        active.statusLine = label;
+      } else if (item?.type === "webSearch") {
+        isExecutingTool = true;
+        const q = sanitizeActivityText(String(item.query || ""), this.paths.workspaceDir);
+        const label = q ? `🌐 Tìm web: ${truncateActivityText(q, 48)}` : "🌐 Tìm kiếm web";
+        this.upsertActivity(active, {
+          id: itemId,
+          kind: "webSearch",
+          status: "running",
+          label,
+        });
+        active.statusLine = label;
       }
-      Promise.resolve(
-        active.onProgress?.({
-          type: "status",
-          statusLine: active.statusLine,
-          isExecutingTool,
-          text: active.textBuffer,
-          turnId,
-          codexThreadId: threadId,
-        }),
-      ).catch(() => {});
+      this.emitProgress(active, "status", isExecutingTool);
       return;
     }
 
     if (notif.method === "item/completed") {
-      const item = params.item as { type?: string; text?: string } | undefined;
+      const item = params.item as
+        | {
+            id?: string;
+            type?: string;
+            text?: string;
+            command?: string;
+            commandActions?: v2.CommandAction[];
+            status?: string;
+            exitCode?: number | null;
+            durationMs?: number | null;
+            aggregatedOutput?: string | null;
+            changes?: Array<{ path?: string }>;
+            server?: string;
+            tool?: string;
+            error?: { message?: string } | string | null;
+            query?: string;
+          }
+        | undefined;
       if (item?.type === "agentMessage" && typeof item.text === "string" && item.text.trim()) {
         active.textBuffer = item.text;
+        return;
+      }
+
+      const itemId = typeof item?.id === "string" && item.id ? item.id : "";
+      if (!itemId) return;
+
+      if (item?.type === "commandExecution") {
+        const desc = buildCommandActivityDescriptor(
+          { command: item.command, commandActions: item.commandActions },
+          this.paths.workspaceDir,
+        );
+        const failed =
+          item.status === "failed" ||
+          (typeof item.exitCode === "number" && item.exitCode !== 0);
+        const declined = item.status === "declined";
+        const status = declined ? "declined" : failed ? "failed" : "completed";
+        const errorOutput = failed
+          ? trimErrorOutputTail(item.aggregatedOutput, this.paths.workspaceDir)
+          : undefined;
+        this.upsertActivity(active, {
+          id: itemId,
+          kind: desc.kind,
+          status,
+          label: desc.label,
+          rawCommand: desc.rawCommand,
+          exitCode: item.exitCode ?? null,
+          durationMs: item.durationMs ?? null,
+          ...(errorOutput ? { errorOutput } : {}),
+        });
+        const stillRunning = active.activities.some((a) => a.status === "running");
+        this.emitProgress(active, "status", stillRunning);
+      } else if (item?.type === "fileChange") {
+        const desc = buildFileChangeActivityDescriptor(item.changes, this.paths.workspaceDir);
+        const status =
+          item.status === "declined"
+            ? "declined"
+            : item.status === "failed"
+              ? "failed"
+              : "completed";
+        this.upsertActivity(active, {
+          id: itemId,
+          kind: "fileChange",
+          status,
+          label: desc.label,
+          ...(desc.detail ? { detail: desc.detail } : {}),
+        });
+        const stillRunning = active.activities.some((a) => a.status === "running");
+        this.emitProgress(active, "status", stillRunning);
+      } else if (item?.type === "mcpToolCall") {
+        const label = `🔌 MCP ${item.server || ""}/${item.tool || ""}`.trim();
+        const failed = item.status === "failed" || Boolean(item.error);
+        const errMsg =
+          typeof item.error === "string"
+            ? item.error
+            : typeof item.error?.message === "string"
+              ? item.error.message
+              : "";
+        const errorOutput = failed
+          ? trimErrorOutputTail(errMsg, this.paths.workspaceDir)
+          : undefined;
+        this.upsertActivity(active, {
+          id: itemId,
+          kind: "mcp",
+          status: failed ? "failed" : "completed",
+          label,
+          durationMs: item.durationMs ?? null,
+          detail: `${item.server || ""}/${item.tool || ""}`,
+          ...(errorOutput ? { errorOutput } : {}),
+        });
+        const stillRunning = active.activities.some((a) => a.status === "running");
+        this.emitProgress(active, "status", stillRunning);
+      } else if (item?.type === "webSearch") {
+        const q = sanitizeActivityText(String(item.query || ""), this.paths.workspaceDir);
+        this.upsertActivity(active, {
+          id: itemId,
+          kind: "webSearch",
+          status: "completed",
+          label: q ? `🌐 Tìm web: ${truncateActivityText(q, 48)}` : "🌐 Tìm kiếm web",
+        });
+        const stillRunning = active.activities.some((a) => a.status === "running");
+        this.emitProgress(active, "status", stillRunning);
       }
       return;
     }
@@ -478,32 +714,29 @@ export class TurnQueueManager {
       const turn = params.turn as {
         status?: string;
         error?: { message?: string } | null;
+        durationMs?: number | null;
       };
       const turnStatus = String(turn?.status || "completed");
+      const rawDurationMs =
+        typeof turn?.durationMs === "number" && turn.durationMs >= 0 ? turn.durationMs : undefined;
       if (turnStatus === "interrupted") {
         this.finishActiveTurn(active, {
           status: "interrupted",
           finalText: active.textBuffer,
-          codexThreadId: threadId,
-          turnId,
-          model: active.model,
+          rawDurationMs,
         });
       } else if (turnStatus === "failed") {
         this.finishActiveTurn(active, {
           status: "failed",
           finalText: active.textBuffer,
           error: turn?.error?.message || "Lượt chạy Codex gặp lỗi.",
-          codexThreadId: threadId,
-          turnId,
-          model: active.model,
+          rawDurationMs,
         });
       } else {
         this.finishActiveTurn(active, {
           status: "completed",
           finalText: active.textBuffer,
-          codexThreadId: threadId,
-          turnId,
-          model: active.model,
+          rawDurationMs,
         });
       }
     }
@@ -511,8 +744,28 @@ export class TurnQueueManager {
 
   private handleCodexServerRequest(req: IncomingServerRequest): void {
     const threadId = typeof req.params.threadId === "string" ? req.params.threadId : "";
+    const turnId = typeof req.params.turnId === "string" ? req.params.turnId : "";
     const threadKey = threadId ? this.codexThreadToKey.get(threadId) : undefined;
     const thread = threadKey ? this.threadStore.getByKey(threadKey) : null;
+
+    let active =
+      threadId && turnId ? this.activeByCodexKey.get(`${threadId}:${turnId}`) : undefined;
+    if (!active && threadId) {
+      for (const candidate of this.activeByCodexKey.values()) {
+        if (candidate.codexThreadId === threadId) {
+          active = candidate;
+          break;
+        }
+      }
+    }
+    if (active) {
+      const reqKey = String(req.id);
+      active.pendingRequestIds.add(reqKey);
+      this.pendingRequestToTurn.set(reqKey, {
+        codexKey: `${active.codexThreadId}:${active.turnId}`,
+        startedAt: Date.now(),
+      });
+    }
 
     if (!this.serverRequestHandler) {
       this.client.respondErrorToServerRequest(req.id, "Chưa gắn bộ xử lý duyệt yêu cầu.");
@@ -527,7 +780,47 @@ export class TurnQueueManager {
     });
   }
 
-  private finishActiveTurn(active: ActiveTurnState, result: TurnExecutionResult): void {
+  private finishActiveTurn(
+    active: ActiveTurnState,
+    outcome: {
+      status: "completed" | "interrupted" | "failed";
+      finalText: string;
+      error?: string;
+      rawDurationMs?: number;
+    },
+  ): void {
+    const now = Date.now();
+    for (const reqKey of Array.from(active.pendingRequestIds)) {
+      const entry = this.pendingRequestToTurn.get(reqKey);
+      if (entry) {
+        active.approvalWaitMs += Math.max(0, now - entry.startedAt);
+        this.pendingRequestToTurn.delete(reqKey);
+      }
+      active.pendingRequestIds.delete(reqKey);
+    }
+
+    const rawElapsedMs =
+      typeof outcome.rawDurationMs === "number"
+        ? outcome.rawDurationMs
+        : Math.max(0, now - active.startedAtMs);
+    const workedMs = Math.max(0, rawElapsedMs - active.approvalWaitMs);
+
+    const result: TurnExecutionResult = {
+      status: outcome.status,
+      finalText: outcome.finalText,
+      ...(outcome.error ? { error: outcome.error } : {}),
+      codexThreadId: active.codexThreadId,
+      turnId: active.turnId,
+      model: active.model,
+      reasoningEffort: active.reasoningEffort,
+      workedMs,
+      approvalWaitMs: active.approvalWaitMs,
+      activities: active.activities.map((item) => ({
+        ...item,
+        status: item.status === "running" ? (outcome.status === "completed" ? "completed" : "failed") : item.status,
+      })),
+    };
+
     this.activeByCodexKey.delete(`${active.codexThreadId}:${active.turnId}`);
     if (this.activeByThreadKey.get(active.threadKey) === active) {
       this.activeByThreadKey.delete(active.threadKey);
@@ -541,7 +834,14 @@ export class TurnQueueManager {
         result.status === "completed"
           ? result.finalText.slice(0, 160)
           : result.error || result.status,
-      detail: { model: result.model, turnId: result.turnId },
+      detail: {
+        model: result.model,
+        effort: result.reasoningEffort,
+        workedMs: result.workedMs,
+        approvalWaitMs: result.approvalWaitMs,
+        activitiesCount: result.activities.length,
+        turnId: result.turnId,
+      },
     });
 
     active.resolve(result);

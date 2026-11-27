@@ -74,6 +74,24 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE threads ADD COLUMN reasoning_effort TEXT;
     `,
   },
+  {
+    version: 3,
+    sql: `
+      CREATE TABLE IF NOT EXISTS turn_activity_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        turn_id TEXT NOT NULL UNIQUE,
+        thread_key TEXT NOT NULL,
+        model TEXT NOT NULL,
+        reasoning_effort TEXT NOT NULL,
+        status TEXT NOT NULL,
+        worked_ms INTEGER NOT NULL DEFAULT 0,
+        approval_wait_ms INTEGER NOT NULL DEFAULT 0,
+        activities_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_turn_logs_thread ON turn_activity_logs (thread_key, id DESC);
+    `,
+  },
 ];
 
 export class AssistantDatabase {
