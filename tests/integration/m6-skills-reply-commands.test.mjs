@@ -1,0 +1,407 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { CodexAppServerClient } from "../../dist/codex/codex-app-server-client.js";
+import { TurnQueueManager } from "../../dist/codex/turn-queue-manager.js";
+import { CodexHomeSynchronizer } from "../../dist/config/codex-home-sync.js";
+import { resolveAssistantPaths } from "../../dist/config/paths.js";
+import { SettingsStore } from "../../dist/config/settings-store.js";
+import { ApprovalStore } from "../../dist/db/approval-store.js";
+import { AuditStore } from "../../dist/db/audit-store.js";
+import { AssistantDatabase } from "../../dist/db/database.js";
+import { TelegramStateStore } from "../../dist/db/telegram-state-store.js";
+import { ThreadStore } from "../../dist/db/thread-store.js";
+import { GatewayHealthWatcher } from "../../dist/gateway/gateway-health-watcher.js";
+import { MemoryLoader } from "../../dist/memory/memory-loader.js";
+import { PathPolicy } from "../../dist/security/path-policy.js";
+import { ApprovalPresenter } from "../../dist/telegram/approval-presenter.js";
+import { InboxDownloader } from "../../dist/telegram/inbox-downloader.js";
+import { TelegramApiClient } from "../../dist/telegram/telegram-api-client.js";
+import { TelegramBotService } from "../../dist/telegram/telegram-bot-service.js";
+
+const MOCK_SKILLS_APP_SERVER_JS = `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let turnCounter = 0;
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    send({ id: msg.id, result: { userAgent: "mock/0.171.0", codexHome: process.env.CODEX_HOME } });
+    return;
+  }
+  if (msg.method === "skills/list") {
+    send({
+      id: msg.id,
+      result: {
+        data: [
+          {
+            cwd: (msg.params && msg.params.cwds && msg.params.cwds[0]) || "/tmp",
+            errors: [],
+            skills: [
+              {
+                name: "openai-docs",
+                description: "System docs",
+                shortDescription: "Tra cứu tài liệu OpenAI",
+                path: "/tmp/skills/.system/openai-docs/SKILL.md",
+                scope: "system",
+                enabled: true,
+                pluginId: null,
+              },
+              {
+                name: "disabled-skill",
+                description: "Disabled",
+                path: "/tmp/skills/disabled/SKILL.md",
+                scope: "user",
+                enabled: false,
+                pluginId: null,
+              },
+              {
+                name: "gemini-image",
+                description: "Tạo ảnh bằng Gemini",
+                shortDescription: "Tạo và sửa ảnh Gemini",
+                path: "/tmp/skills/gemini-image/SKILL.md",
+                scope: "user",
+                enabled: true,
+                pluginId: null,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.method === "mcpServerStatus/list") {
+    send({
+      id: msg.id,
+      result: {
+        data: [
+          {
+            name: "assistant_telegram",
+            runtimeStatus: "connected",
+            pluginId: null,
+            httpOrigin: null,
+            serverInfo: null,
+            serverCapabilities: null,
+            toolListMeta: null,
+            tools: { telegram_send_file: {}, telegram_send_photo: {} },
+            toolsError: null,
+            resources: [],
+            resourceTemplates: [],
+            authStatus: "unsupported",
+          },
+        ],
+        nextCursor: null,
+      },
+    });
+    return;
+  }
+  if (msg.method === "thread/start") {
+    send({
+      id: msg.id,
+      result: { thread: { id: "thr_m6_1" }, model: msg.params.model || "gemini/gemini-2.5-flash" },
+    });
+    return;
+  }
+  if (msg.method === "thread/resume") {
+    send({
+      id: msg.id,
+      result: { thread: { id: msg.params.threadId }, model: msg.params.model || "gemini/gemini-2.5-flash" },
+    });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    turnCounter += 1;
+    const turnId = "turn_" + turnCounter;
+    const threadId = msg.params.threadId;
+    const inputs = msg.params.input || [];
+    const text = inputs.find((i) => i.type === "text")?.text || "";
+    const skillNames = inputs.filter((i) => i.type === "skill").map((i) => i.name);
+    const imagePaths = inputs.filter((i) => i.type === "localImage").map((i) => i.path);
+    send({ id: msg.id, result: { turn: { id: turnId } } });
+    setTimeout(() => {
+      send({
+        method: "item/agentMessage/delta",
+        params: {
+          threadId,
+          turnId,
+          itemId: "msg_" + turnCounter,
+          delta: JSON.stringify({ text, skillNames, imageCount: imagePaths.length }),
+        },
+      });
+      send({
+        method: "turn/completed",
+        params: { threadId, turn: { id: turnId, status: "completed", error: null } },
+      });
+    }, 10);
+  }
+});
+`;
+
+async function waitFor(fn, timeoutMs = 4000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const val = fn();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error("Timeout waiting for condition");
+}
+
+test("M6: /skills, chọn skill 1 lần, $skill, reply context (quote + tệp + lọc forum topic), /mcp, /memory, /remember, /limits", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-assistant-m6-"));
+  const mockScriptPath = path.join(root, "mock-app-server.cjs");
+  fs.writeFileSync(mockScriptPath, MOCK_SKILLS_APP_SERVER_JS, "utf8");
+
+  const homeDir = path.join(root, "home");
+  fs.mkdirSync(path.join(homeDir, ".codex-m365-copilot"), { recursive: true });
+  fs.writeFileSync(
+    path.join(homeDir, ".codex-m365-copilot", "catalog.json"),
+    JSON.stringify({ models: [{ slug: "gemini/gemini-2.5-flash", display_name: "Gemini" }] }),
+    "utf8",
+  );
+
+  const sentTelegramCalls = [];
+  const fakeFetch = async (url, init) => {
+    const strUrl = String(url);
+    if (strUrl.includes("/v1/limits")) {
+      return new Response(
+        JSON.stringify({
+          entries: [
+            {
+              providerId: "gemini",
+              profileId: "main",
+              profileName: "Main",
+              status: "ready",
+              windows: [{ usedPercent: 90 }],
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (strUrl.includes("api.telegram.org/bot") && strUrl.endsWith("/getFile")) {
+      return new Response(
+        JSON.stringify({ ok: true, result: { file_path: "photos/reply.jpg", file_size: 4 } }),
+        { status: 200 },
+      );
+    }
+    if (strUrl.includes("api.telegram.org/file/bot")) {
+      return new Response(Buffer.from([0xff, 0xd8, 0xff, 0xd9]), { status: 200 });
+    }
+    if (strUrl.includes("api.telegram.org")) {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      sentTelegramCalls.push({ url: strUrl, body });
+      return new Response(
+        JSON.stringify({ ok: true, result: { message_id: sentTelegramCalls.length } }),
+        { status: 200 },
+      );
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  const paths = resolveAssistantPaths({
+    homeDir,
+    dataDir: path.join(homeDir, ".codex-assistant"),
+    workspaceDir: path.join(homeDir, "CodexAssistant"),
+  });
+  const db = new AssistantDatabase(paths.databasePath);
+  const settingsStore = new SettingsStore(paths);
+  settingsStore.update({
+    telegram: {
+      botToken: "123456:TEST_TOKEN",
+      allowedChatId: "777",
+      allowedUserId: "888",
+    },
+  });
+
+  const threadStore = new ThreadStore(db.db);
+  const approvalStore = new ApprovalStore(db.db);
+  const tgState = new TelegramStateStore(db.db);
+  const auditStore = new AuditStore(db.db);
+  const memoryLoader = new MemoryLoader(paths);
+  const pathPolicy = new PathPolicy(paths, () => settingsStore.getInternal().security.allowedRoots);
+  const homeSync = new CodexHomeSynchronizer(
+    paths,
+    "/tmp/mcp.js",
+    () => "http://127.0.0.1:17920/internal/mcp",
+    () => "sec",
+  );
+  const codexClient = new CodexAppServerClient({
+    codexHomeDir: paths.codexHomeDir,
+    command: process.execPath,
+    args: [mockScriptPath],
+  });
+  const turnQueue = new TurnQueueManager(
+    codexClient,
+    paths,
+    settingsStore,
+    homeSync,
+    threadStore,
+    memoryLoader,
+    pathPolicy,
+    auditStore,
+  );
+  const apiClient = new TelegramApiClient({ fetchImpl: fakeFetch });
+  const approvalPresenter = new ApprovalPresenter(apiClient, approvalStore, codexClient, auditStore);
+  const inboxDownloader = new InboxDownloader(paths, apiClient);
+  const watcher = new GatewayHealthWatcher(settingsStore, auditStore, async () => {}, fakeFetch);
+
+  const botService = new TelegramBotService(
+    apiClient,
+    settingsStore,
+    tgState,
+    threadStore,
+    turnQueue,
+    approvalPresenter,
+    inboxDownloader,
+    homeSync,
+    auditStore,
+  );
+  botService.setMemoryLoader(memoryLoader);
+  botService.setGatewayWatcher(watcher);
+
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const topicMsgBase = {
+      date: now,
+      chat: { id: 777, type: "supergroup", is_forum: true },
+      from: { id: 888 },
+      message_thread_id: 42,
+      is_topic_message: true,
+    };
+
+    // 1. /skills: user skill lên đầu, ẩn disabled-skill, tạo nút bấm sk:...
+    await botService.handleUpdate({
+      update_id: 1,
+      message: { ...topicMsgBase, message_id: 100, text: "/skills" },
+    });
+    const skillsMsg = sentTelegramCalls.at(-1).body;
+    assert.ok(skillsMsg.text.includes("gemini-image"));
+    assert.ok(skillsMsg.text.includes("openai-docs"));
+    assert.equal(skillsMsg.text.includes("disabled-skill"), false);
+    assert.ok(skillsMsg.text.indexOf("gemini-image") < skillsMsg.text.indexOf("openai-docs"));
+    assert.equal(skillsMsg.reply_markup.inline_keyboard[0][0].callback_data, "sk:gemini-image");
+
+    // 2. Bấm nút chọn gemini-image -> tin kế tiếp nhận skill, tin thứ 2 không còn nhận nữa.
+    await botService.handleUpdate({
+      update_id: 2,
+      callback_query: {
+        id: "cb_1",
+        from: { id: 888 },
+        data: "sk:gemini-image",
+        message: { chat: { id: 777 }, message_thread_id: 42, is_topic_message: true, message_id: 100 },
+      },
+    });
+
+    const beforeTurn1 = sentTelegramCalls.length;
+    await botService.handleUpdate({
+      update_id: 3,
+      message: {
+        ...topicMsgBase,
+        message_id: 101,
+        text: "vẽ con mèo",
+        // Reply giả của Forum Topic (forum_topic_created) phải bị bỏ qua.
+        reply_to_message: {
+          message_id: 42,
+          forum_topic_created: { name: "Chung" },
+          text: "Topic created",
+        },
+      },
+    });
+    const turn1Edit = await waitFor(() =>
+      sentTelegramCalls
+        .slice(beforeTurn1)
+        .find((c) => c.url.endsWith("/editMessageText") && c.body.reply_markup?.inline_keyboard?.length === 0),
+    );
+    const turn1Payload = JSON.parse(turn1Edit.body.text.replace(/\\/g, ""));
+    assert.deepEqual(turn1Payload.skillNames, ["gemini-image"]);
+    assert.equal(turn1Payload.text, "vẽ con mèo");
+
+    // 3. Tin thứ 2 dùng $openai-docs + $khong-ton-tai, và reply thật có quote + ảnh đính kèm.
+    const beforeTurn2 = sentTelegramCalls.length;
+    await botService.handleUpdate({
+      update_id: 4,
+      message: {
+        ...topicMsgBase,
+        message_id: 102,
+        text: "$openai-docs $khong-ton-tai giải thích phần này",
+        quote: { text: "đoạn quote được bôi chọn" },
+        reply_to_message: {
+          message_id: 99,
+          text: "Tin nhắn gốc rất dài đáng lẽ không được chọn hết",
+          photo: [{ file_id: "file_reply_img", file_size: 4 }],
+        },
+      },
+    });
+    const turn2Edit = await waitFor(() =>
+      sentTelegramCalls
+        .slice(beforeTurn2)
+        .find((c) => c.url.endsWith("/editMessageText") && c.body.reply_markup?.inline_keyboard?.length === 0),
+    );
+    const turn2Payload = JSON.parse(turn2Edit.body.text.replace(/\\/g, ""));
+    assert.deepEqual(turn2Payload.skillNames, ["openai-docs"]);
+    assert.equal(turn2Payload.imageCount, 1);
+    assert.ok(turn2Payload.text.includes("đoạn quote được bôi chọn"));
+    assert.equal(turn2Payload.text.includes("Tin nhắn gốc rất dài"), false);
+    assert.ok(turn2Payload.text.includes("$khong-ton-tai"));
+
+    // 4. /mcp
+    await botService.handleUpdate({
+      update_id: 5,
+      message: { ...topicMsgBase, message_id: 103, text: "/mcp" },
+    });
+    const mcpMsg = sentTelegramCalls.at(-1).body;
+    assert.ok(mcpMsg.text.includes("assistant_telegram"));
+    assert.ok(mcpMsg.text.includes("2 tool"));
+
+    // 5. /remember -> ghi thẳng vào notes.md, /memory -> xem + chuyển tab profile.md
+    await botService.handleUpdate({
+      update_id: 6,
+      message: { ...topicMsgBase, message_id: 104, text: "/remember Luôn trả lời ngắn gọn" },
+    });
+    assert.ok(memoryLoader.readMemories().notes.includes("Luôn trả lời ngắn gọn"));
+
+    await botService.handleUpdate({
+      update_id: 7,
+      message: { ...topicMsgBase, message_id: 105, text: "/memory" },
+    });
+    const memMsg = sentTelegramCalls.at(-1);
+    assert.ok(memMsg.body.text.includes("notes.md"));
+    assert.ok(memMsg.body.text.includes("Luôn trả lời ngắn gọn"));
+
+    await botService.handleUpdate({
+      update_id: 8,
+      callback_query: {
+        id: "cb_mem",
+        from: { id: 888 },
+        data: "mem:profile",
+        message: { chat: { id: 777 }, message_thread_id: 42, is_topic_message: true, message_id: 999 },
+      },
+    });
+    assert.ok(sentTelegramCalls.at(-1).body.text.includes("profile.md"));
+
+    // 6. /limits -> hiển thị 90% kèm cảnh báo ⚠️
+    await botService.handleUpdate({
+      update_id: 9,
+      message: { ...topicMsgBase, message_id: 106, text: "/limits" },
+    });
+    const limitsMsg = sentTelegramCalls.at(-1).body;
+    assert.ok(limitsMsg.text.includes("gemini"));
+    assert.ok(limitsMsg.text.includes("90%"));
+    assert.ok(limitsMsg.text.includes("⚠️"));
+  } finally {
+    await codexClient.stop();
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

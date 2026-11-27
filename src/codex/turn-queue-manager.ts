@@ -30,12 +30,18 @@ export interface TurnExecutionResult {
   model: string;
 }
 
+export interface TurnSkillInput {
+  name: string;
+  path: string;
+}
+
 export interface EnqueueTurnInput {
   chatId: string;
   topicId: number | null;
   topicTitle?: string;
   promptText: string;
   localImages?: string[];
+  skills?: TurnSkillInput[];
   onProgress?: (event: TurnProgressEvent) => void | Promise<void>;
 }
 
@@ -149,6 +155,38 @@ export class TurnQueueManager {
     if (!active) return false;
     await this.client.interruptTurn(active.codexThreadId, active.turnId);
     return true;
+  }
+
+  async listWorkspaceSkills(forceReload = false): Promise<v2.SkillMetadata[]> {
+    const res = await this.client.listSkills({
+      cwds: [this.paths.workspaceDir],
+      forceReload,
+    });
+    const dedup = new Map<string, v2.SkillMetadata>();
+    for (const entry of res?.data ?? []) {
+      for (const skill of entry.skills ?? []) {
+        const key = `${skill.name}::${skill.path}`;
+        if (!dedup.has(key)) {
+          dedup.set(key, skill);
+        }
+      }
+    }
+    return Array.from(dedup.values());
+  }
+
+  async listMcpServerStatus(): Promise<v2.McpServerStatus[]> {
+    const items: v2.McpServerStatus[] = [];
+    let cursor: string | null | undefined = undefined;
+    for (let page = 0; page < 10; page++) {
+      const res = await this.client.listMcpServerStatus({
+        detail: "toolsAndAuthOnly",
+        ...(cursor ? { cursor } : {}),
+      });
+      items.push(...(res?.data ?? []));
+      if (!res?.nextCursor) break;
+      cursor = res.nextCursor;
+    }
+    return items;
   }
 
   async enqueueTurn(input: EnqueueTurnInput): Promise<TurnExecutionResult> {
@@ -270,13 +308,25 @@ export class TurnQueueManager {
         path: imgPath,
       });
     }
+    for (const skill of input.skills ?? []) {
+      userInputs.push({
+        type: "skill",
+        name: skill.name,
+        path: skill.path,
+      });
+    }
 
     this.auditStore.log({
       kind: "turn.started",
       threadKey: thread.threadKey,
       actor: "telegram-user",
       summary: input.promptText.slice(0, 160),
-      detail: { model, provider, images: input.localImages ?? [] },
+      detail: {
+        model,
+        provider,
+        images: input.localImages ?? [],
+        skills: (input.skills ?? []).map((s) => s.name),
+      },
     });
 
     const { turnId } = await this.client.startTurn({

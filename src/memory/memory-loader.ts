@@ -81,6 +81,26 @@ export class MemoryLoader {
     fs.writeFileSync(target, `${String(content ?? "").trimEnd()}\n`, "utf8");
   }
 
+  appendNote(rawNote: string, now = new Date()): string {
+    this.ensureWorkspaceScaffold();
+    const cleanNote = String(rawNote || "")
+      .replace(/\r?\n+/g, " ")
+      .trim();
+    if (!cleanNote) {
+      throw new Error("Nội dung ghi nhớ trống.");
+    }
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, "0");
+    const d = String(now.getDate()).padStart(2, "0");
+    const entry = `- [${y}-${m}-${d}] ${cleanNote}`;
+
+    const target = path.join(this.paths.memoryDir, "notes.md");
+    const existing = fs.existsSync(target) ? fs.readFileSync(target, "utf8").trimEnd() : "";
+    const nextContent = existing ? `${existing}\n${entry}\n` : `${entry}\n`;
+    fs.writeFileSync(target, nextContent, "utf8");
+    return entry;
+  }
+
   buildDeveloperInstructions(options: {
     threadToken: string;
     allowedRoots: string[];

@@ -139,6 +139,9 @@ export class AssistantDaemon {
       this.auditStore,
       (title, body) => this.telegramBot.sendSystemAlert(title, body),
     );
+
+    this.telegramBot.setMemoryLoader(this.memoryLoader);
+    this.telegramBot.setGatewayWatcher(this.gatewayWatcher);
   }
 
   async start(): Promise<void> {

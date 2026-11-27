@@ -333,12 +333,14 @@ export class CodexAppServerClient extends EventEmitter {
     await this.request("config/mcpServer/reload", undefined, 15000);
   }
 
-  async listMcpServerStatus(): Promise<unknown> {
-    return this.request("mcpServerStatus/list", {}, 15000);
+  async listMcpServerStatus(
+    params: v2.ListMcpServerStatusParams = {},
+  ): Promise<v2.ListMcpServerStatusResponse> {
+    return this.request<v2.ListMcpServerStatusResponse>("mcpServerStatus/list", params, 15000);
   }
 
-  async listSkills(): Promise<unknown> {
-    return this.request("skills/list", {}, 15000);
+  async listSkills(params: v2.SkillsListParams = {}): Promise<v2.SkillsListResponse> {
+    return this.request<v2.SkillsListResponse>("skills/list", params, 15000);
   }
 
   async restart(): Promise<void> {

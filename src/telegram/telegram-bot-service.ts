@@ -1,10 +1,13 @@
 import telegramifyMarkdown from "telegramify-markdown";
-import type { TurnQueueManager } from "../codex/turn-queue-manager.js";
+import type { v2 } from "../codex/protocol/index.js";
+import type { TurnQueueManager, TurnSkillInput } from "../codex/turn-queue-manager.js";
 import type { CodexHomeSynchronizer } from "../config/codex-home-sync.js";
 import type { SettingsStore } from "../config/settings-store.js";
 import type { AuditStore } from "../db/audit-store.js";
 import type { TelegramStateStore } from "../db/telegram-state-store.js";
 import { buildThreadKey, type ThreadStore } from "../db/thread-store.js";
+import type { GatewayHealthWatcher } from "../gateway/gateway-health-watcher.js";
+import type { MemoryLoader } from "../memory/memory-loader.js";
 import type { ApprovalPresenter } from "./approval-presenter.js";
 import type { InboxDownloader } from "./inbox-downloader.js";
 import { escapeTelegramHtml, type TelegramApiClient } from "./telegram-api-client.js";
@@ -12,6 +15,11 @@ import { escapeTelegramHtml, type TelegramApiClient } from "./telegram-api-clien
 const BACKOFF_MS = [2000, 5000, 15000, 30000];
 const PROGRESS_EDIT_THROTTLE_MS = 1800;
 const LONG_MESSAGE_THRESHOLD = 3500;
+const SKILL_SELECTION_TTL_MS = 10 * 60 * 1000;
+const REPLY_TEXT_MAX_CHARS = 2000;
+const TELEGRAM_CALLBACK_MAX_BYTES = 64;
+
+type MemoryTab = "notes" | "profile" | "preferences";
 
 function convertMarkdownToTelegramV2(markdown: string): string | null {
   try {
@@ -20,6 +28,63 @@ function convertMarkdownToTelegramV2(markdown: string): string | null {
   } catch {
     return null;
   }
+}
+
+function truncateText(text: string, maxChars: number): string {
+  const clean = String(text || "").trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, maxChars - 3)}...`;
+}
+
+function sortEnabledSkills(skills: v2.SkillMetadata[]): v2.SkillMetadata[] {
+  const rank = (scope: v2.SkillScope): number => {
+    if (scope === "user") return 0;
+    if (scope === "system") return 2;
+    return 1;
+  };
+  return skills
+    .filter((s) => s.enabled)
+    .slice()
+    .sort((a, b) => {
+      const diff = rank(a.scope) - rank(b.scope);
+      return diff !== 0 ? diff : a.name.localeCompare(b.name);
+    });
+}
+
+function buildSkillCallbackData(skillName: string, index: number): string {
+  const direct = `sk:${skillName}`;
+  if (Buffer.byteLength(direct, "utf8") <= TELEGRAM_CALLBACK_MAX_BYTES) {
+    return direct;
+  }
+  return `sk:#${index}`;
+}
+
+function extractSkillMentions(text: string): string[] {
+  const matches: string[] = [];
+  const regex = /(?:^|\s)\$([A-Za-z0-9][A-Za-z0-9._-]*)/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    matches.push(match[1]);
+  }
+  return matches;
+}
+
+function renderMemoryMessage(tab: MemoryTab, content: string): { textHtml: string; replyMarkup: unknown } {
+  const titles: Record<MemoryTab, string> = {
+    notes: "📝 <b>notes.md</b> (Ghi chú dài hạn)",
+    profile: "👤 <b>profile.md</b> (Hồ sơ người dùng)",
+    preferences: "⚙️ <b>preferences.md</b> (Quy tắc làm việc)",
+  };
+  const body = truncateText(content || "(Trống)", 3500);
+  const buttons: Array<{ text: string; callback_data: string }> = [];
+  if (tab !== "notes") buttons.push({ text: "📝 Xem notes.md", callback_data: "mem:notes" });
+  if (tab !== "profile") buttons.push({ text: "👤 Xem profile.md", callback_data: "mem:profile" });
+  if (tab !== "preferences") buttons.push({ text: "⚙️ Xem preferences.md", callback_data: "mem:preferences" });
+
+  return {
+    textHtml: `${titles[tab]}\n<pre>${escapeTelegramHtml(body)}</pre>`,
+    replyMarkup: { inline_keyboard: [buttons] },
+  };
 }
 
 export interface TelegramPollingStatus {
@@ -42,6 +107,13 @@ export class TelegramBotService {
   private abortController: AbortController | null = null;
   private backoffTimer: NodeJS.Timeout | null = null;
   private consecutiveErrors = 0;
+  private memoryLoader: MemoryLoader | null = null;
+  private gatewayWatcher: GatewayHealthWatcher | null = null;
+  private readonly pendingSkillByThread = new Map<
+    string,
+    { name: string; path: string; expiresAt: number }
+  >();
+  private readonly skillMenuCache = new Map<string, v2.SkillMetadata[]>();
   private status: TelegramPollingStatus = {
     state: "stopped",
     lastPollAt: null,
@@ -60,6 +132,14 @@ export class TelegramBotService {
     private readonly auditStore: AuditStore,
     private readonly logger: Pick<Console, "info" | "warn" | "error"> = console,
   ) {}
+
+  setMemoryLoader(loader: MemoryLoader): void {
+    this.memoryLoader = loader;
+  }
+
+  setGatewayWatcher(watcher: GatewayHealthWatcher): void {
+    this.gatewayWatcher = watcher;
+  }
 
   getStatus(): TelegramPollingStatus {
     return { ...this.status };
@@ -113,6 +193,11 @@ export class TelegramBotService {
   private async registerCommands(botToken: string): Promise<void> {
     await this.apiClient.setMyCommands(botToken, [
       { command: "status", description: "Xem trạng thái trợ lý & lượt chạy" },
+      { command: "skills", description: "Xem & gắn skill cho tin kế tiếp" },
+      { command: "mcp", description: "Trạng thái các MCP server" },
+      { command: "memory", description: "Xem bộ nhớ trợ lý" },
+      { command: "remember", description: "Ghi nhớ nhanh vào notes.md" },
+      { command: "limits", description: "Xem quota tài khoản AI Web" },
       { command: "model", description: "Đổi model AI cho luồng hiện tại" },
       { command: "new", description: "Bắt đầu cuộc hội thoại mới" },
       { command: "threads", description: "Danh sách các luồng/Topic" },
@@ -357,6 +442,72 @@ export class TelegramBotService {
           replyMarkup: { inline_keyboard: [] },
         });
       }
+      return;
+    }
+
+    if (prefix === "sk") {
+      const chatId = String(msg?.chat?.id || "");
+      const topicId =
+        msg?.is_topic_message && Number.isInteger(msg.message_thread_id)
+          ? Number(msg.message_thread_id)
+          : null;
+      const threadKey = buildThreadKey(chatId, topicId);
+      const selector = data.slice("sk:".length);
+      const skill = await this.resolveSkillSelector(threadKey, selector);
+      if (!skill) {
+        await this.apiClient.answerCallbackQuery({
+          botToken,
+          callbackQueryId: cbId,
+          text: "Không tìm thấy skill này hoặc skill đã bị tắt. Hãy gõ /skills lại.",
+        });
+        return;
+      }
+
+      this.pendingSkillByThread.set(threadKey, {
+        name: skill.name,
+        path: skill.path,
+        expiresAt: Date.now() + SKILL_SELECTION_TTL_MS,
+      });
+
+      await this.apiClient.answerCallbackQuery({
+        botToken,
+        callbackQueryId: cbId,
+        text: `Đã chọn skill ${skill.name} cho tin nhắn kế tiếp.`,
+      });
+      await this.apiClient.sendMessage({
+        botToken,
+        chatId,
+        topicId,
+        textHtml: `🧩 Đã chọn skill <b>${escapeTelegramHtml(skill.name)}</b>. Hãy gửi yêu cầu tiếp theo (hết hạn sau 10 phút).`,
+      });
+      return;
+    }
+
+    if (prefix === "mem") {
+      const chatId = String(msg?.chat?.id || "");
+      const messageId = Number((cb.message as { message_id?: number } | undefined)?.message_id || 0);
+      if (!this.memoryLoader) {
+        await this.apiClient.answerCallbackQuery({
+          botToken,
+          callbackQueryId: cbId,
+          text: "Chưa gắn MemoryLoader.",
+        });
+        return;
+      }
+      const tab: MemoryTab =
+        action === "profile" || action === "preferences" ? action : "notes";
+      const memories = this.memoryLoader.readMemories();
+      const view = renderMemoryMessage(tab, memories[tab]);
+      await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
+      if (messageId) {
+        await this.apiClient.editMessageText({
+          botToken,
+          chatId,
+          messageId,
+          textHtml: view.textHtml,
+          replyMarkup: view.replyMarkup,
+        });
+      }
     }
   }
 
@@ -393,8 +544,8 @@ export class TelegramBotService {
     }
 
     const rawText = String(message.text || message.caption || "").trim();
-    const replyToId =
-      (message.reply_to_message as { message_id?: number } | undefined)?.message_id ?? null;
+    const replyMsg = message.reply_to_message as Record<string, unknown> | undefined;
+    const replyToId = (replyMsg as { message_id?: number } | undefined)?.message_id ?? null;
 
     if (rawText && !rawText.startsWith("/")) {
       const handledInput = await this.approvalPresenter.tryHandleAwaitingTextInput(
@@ -418,31 +569,58 @@ export class TelegramBotService {
       if (handledCmd) return;
     }
 
+    const threadKey = buildThreadKey(chatId, topicId);
+    const replyContext = await this.extractReplyContext(botToken, message, replyMsg, topicId);
     const attachments = await this.inboxDownloader.downloadMessageAttachments(botToken, message);
-    if (!rawText && attachments.length === 0) {
+    if (
+      !rawText &&
+      attachments.length === 0 &&
+      !replyContext.text &&
+      replyContext.attachments.length === 0
+    ) {
       return;
     }
 
+    const selectedSkills = await this.collectTurnSkills(threadKey, rawText);
     const promptParts: string[] = [];
+    if (replyContext.text) {
+      const header = replyContext.isQuote
+        ? "[Đoạn trích dẫn từ tin nhắn được trả lời]"
+        : "[Ngữ cảnh tin nhắn được trả lời]";
+      promptParts.push(header, replyContext.text, "");
+    }
+
     if (rawText) {
+      if (replyContext.text) {
+        promptParts.push("[Yêu cầu hiện tại]");
+      }
       promptParts.push(rawText);
     } else {
       promptParts.push("Người dùng vừa gửi tệp đính kèm, hãy xem và hỏi hoặc xử lý phù hợp.");
     }
 
     const localImages: string[] = [];
-    const docNotes: string[] = [];
-    for (const att of attachments) {
-      if (att.kind === "image") {
-        localImages.push(att.filePath);
-        docNotes.push(`Ảnh đính kèm đã lưu tại: ${att.filePath}`);
-      } else {
-        docNotes.push(`Tệp đính kèm (${att.originalName}, ${att.sizeBytes} bytes) đã lưu tại: ${att.filePath}`);
+    const collectAttachmentNotes = (
+      items: Awaited<ReturnType<InboxDownloader["downloadMessageAttachments"]>>,
+      sectionTitle: string,
+    ): void => {
+      if (items.length === 0) return;
+      const notes: string[] = [];
+      for (const att of items) {
+        if (att.kind === "image") {
+          localImages.push(att.filePath);
+          notes.push(`Ảnh đính kèm đã lưu tại: ${att.filePath}`);
+        } else {
+          notes.push(
+            `Tệp đính kèm (${att.originalName}, ${att.sizeBytes} bytes) đã lưu tại: ${att.filePath}`,
+          );
+        }
       }
-    }
-    if (docNotes.length > 0) {
-      promptParts.push("", "[Tệp đính kèm từ Telegram Inbox]", ...docNotes);
-    }
+      promptParts.push("", sectionTitle, ...notes);
+    };
+
+    collectAttachmentNotes(replyContext.attachments, "[Tệp đính kèm từ tin nhắn được trả lời]");
+    collectAttachmentNotes(attachments, "[Tệp đính kèm từ Telegram Inbox]");
 
     void this.runAssistantTurn({
       botToken,
@@ -451,8 +629,105 @@ export class TelegramBotService {
       topicTitle,
       promptText: promptParts.join("\n"),
       localImages,
+      skills: selectedSkills,
       replyToMessageId: Number(message.message_id || 0) || null,
     });
+  }
+
+  private async extractReplyContext(
+    botToken: string,
+    message: Record<string, unknown>,
+    replyMsg: Record<string, unknown> | undefined,
+    topicId: number | null,
+  ): Promise<{
+    text: string;
+    isQuote: boolean;
+    attachments: Awaited<ReturnType<InboxDownloader["downloadMessageAttachments"]>>;
+  }> {
+    if (!replyMsg) {
+      return { text: "", isQuote: false, attachments: [] };
+    }
+    const isFakeForumReply =
+      Boolean(replyMsg.forum_topic_created) ||
+      (topicId !== null && Number(replyMsg.message_id) === topicId);
+    if (isFakeForumReply) {
+      return { text: "", isQuote: false, attachments: [] };
+    }
+
+    const quoteText = String((message.quote as { text?: string } | undefined)?.text || "").trim();
+    const fallbackText = String(replyMsg.text || replyMsg.caption || "").trim();
+    const text = truncateText(quoteText || fallbackText, REPLY_TEXT_MAX_CHARS);
+
+    let attachments: Awaited<ReturnType<InboxDownloader["downloadMessageAttachments"]>> = [];
+    try {
+      attachments = await this.inboxDownloader.downloadMessageAttachments(botToken, replyMsg);
+    } catch (error) {
+      this.logger.warn("[TelegramBotService] Không tải được tệp từ tin nhắn được reply:", error);
+    }
+
+    return { text, isQuote: Boolean(quoteText), attachments };
+  }
+
+  private async resolveSkillSelector(
+    threadKey: string,
+    selector: string,
+  ): Promise<v2.SkillMetadata | null> {
+    const cached = this.skillMenuCache.get(threadKey) ?? [];
+    if (selector.startsWith("#")) {
+      const idx = Number(selector.slice(1));
+      if (Number.isInteger(idx) && idx >= 0 && idx < cached.length) {
+        return cached[idx].enabled ? cached[idx] : null;
+      }
+    }
+
+    const fromCache = cached.find((s) => s.enabled && s.name === selector);
+    if (fromCache) return fromCache;
+
+    try {
+      const fresh = sortEnabledSkills(await this.turnQueue.listWorkspaceSkills());
+      this.skillMenuCache.set(threadKey, fresh);
+      return fresh.find((s) => s.name === selector) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async collectTurnSkills(threadKey: string, rawText: string): Promise<TurnSkillInput[]> {
+    const selected: TurnSkillInput[] = [];
+    const seenPaths = new Set<string>();
+    const addSkill = (skill: { name: string; path: string }): void => {
+      if (seenPaths.has(skill.path)) return;
+      seenPaths.add(skill.path);
+      selected.push({ name: skill.name, path: skill.path });
+    };
+
+    const pending = this.pendingSkillByThread.get(threadKey);
+    if (pending) {
+      this.pendingSkillByThread.delete(threadKey);
+      if (pending.expiresAt > Date.now()) {
+        addSkill(pending);
+      }
+    }
+
+    const mentions = extractSkillMentions(rawText);
+    if (mentions.length > 0) {
+      try {
+        const available = sortEnabledSkills(await this.turnQueue.listWorkspaceSkills());
+        for (const token of mentions) {
+          const lower = token.toLowerCase();
+          const matched =
+            available.find((s) => s.name === token) ??
+            available.find((s) => s.name.toLowerCase() === lower);
+          if (matched) {
+            addSkill(matched);
+          }
+        }
+      } catch (error) {
+        this.logger.warn("[TelegramBotService] Không thể lấy danh sách skill cho $mention:", error);
+      }
+    }
+
+    return selected;
   }
 
   private async handleSlashCommand(
@@ -473,10 +748,15 @@ export class TelegramBotService {
         topicId,
         textHtml: [
           "🤖 <b>Codex Personal Assistant đã sẵn sàng</b>",
-          "Bạn có thể nhắn yêu cầu bất kỳ, gửi ảnh hoặc tài liệu để xử lý trên máy Mac.",
+          "Bạn có thể nhắn yêu cầu bất kỳ, gửi ảnh/tài liệu, hoặc reply vào tin nhắn cũ để tiếp tục ngữ cảnh.",
           "",
           "<b>Lệnh nhanh:</b>",
           "• /status — Xem trạng thái & lượt đang chạy",
+          "• /skills — Xem & gắn skill cho tin nhắn kế tiếp (hoặc gõ <code>$tên-skill</code>)",
+          "• /mcp — Trạng thái các MCP server",
+          "• /memory — Xem bộ nhớ trợ lý (notes, profile, preferences)",
+          "• /remember &lt;nội dung&gt; — Ghi nhớ nhanh vào notes.md",
+          "• /limits — Xem quota tài khoản AI Web",
           "• /model — Chọn model AI cho luồng này",
           "• /new — Tạo phiên hội thoại mới",
           "• /threads — Xem danh sách luồng/Topic",
@@ -570,7 +850,285 @@ export class TelegramBotService {
       return true;
     }
 
+    if (cmd === "/skills") {
+      await this.handleSkillsCommand(botToken, chatId, topicId, thread.threadKey);
+      return true;
+    }
+
+    if (cmd === "/mcp") {
+      await this.handleMcpCommand(botToken, chatId, topicId);
+      return true;
+    }
+
+    if (cmd === "/memory") {
+      await this.handleMemoryCommand(botToken, chatId, topicId);
+      return true;
+    }
+
+    if (cmd === "/remember") {
+      await this.handleRememberCommand(botToken, chatId, topicId, thread.threadKey, rawText);
+      return true;
+    }
+
+    if (cmd === "/limits") {
+      await this.handleLimitsCommand(botToken, chatId, topicId, settings.gateway.limitWarnThresholdPercent);
+      return true;
+    }
+
     return false;
+  }
+
+  private async handleSkillsCommand(
+    botToken: string,
+    chatId: string,
+    topicId: number | null,
+    threadKey: string,
+  ): Promise<void> {
+    let skills: v2.SkillMetadata[];
+    try {
+      skills = sortEnabledSkills(await this.turnQueue.listWorkspaceSkills(true));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      await this.apiClient.sendMessage({
+        botToken,
+        chatId,
+        topicId,
+        textHtml: `❌ Không lấy được danh sách skill từ Codex: ${escapeTelegramHtml(msg)}`,
+      });
+      return;
+    }
+
+    if (skills.length === 0) {
+      await this.apiClient.sendMessage({
+        botToken,
+        chatId,
+        topicId,
+        textHtml: "ℹ️ Hiện chưa có skill nào đang bật.",
+      });
+      return;
+    }
+
+    this.skillMenuCache.set(threadKey, skills);
+
+    const userSkills = skills.filter((s) => s.scope !== "system");
+    const systemSkills = skills.filter((s) => s.scope === "system");
+    const lines: string[] = [
+      "🧩 <b>Danh sách Skills đang bật</b>",
+      "<i>Bấm nút bên dưới để gắn skill cho tin nhắn kế tiếp, hoặc gõ thẳng</i> <code>$tên-skill yêu cầu...</code>",
+    ];
+
+    const formatSkillLine = (s: v2.SkillMetadata): string => {
+      const desc = truncateText(
+        s.interface?.shortDescription || s.shortDescription || s.description || "",
+        80,
+      );
+      return desc
+        ? `• <code>${escapeTelegramHtml(s.name)}</code> — ${escapeTelegramHtml(desc)}`
+        : `• <code>${escapeTelegramHtml(s.name)}</code>`;
+    };
+
+    if (userSkills.length > 0) {
+      lines.push("", "<b>Skill cá nhân / Workspace:</b>");
+      for (const s of userSkills) lines.push(formatSkillLine(s));
+    }
+    if (systemSkills.length > 0) {
+      lines.push("", "<b>Skill hệ thống:</b>");
+      for (const s of systemSkills) lines.push(formatSkillLine(s));
+    }
+
+    const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+    for (let i = 0; i < skills.length; i += 2) {
+      const row: Array<{ text: string; callback_data: string }> = [
+        {
+          text: `🧩 ${skills[i].name}`.slice(0, 48),
+          callback_data: buildSkillCallbackData(skills[i].name, i),
+        },
+      ];
+      if (i + 1 < skills.length) {
+        row.push({
+          text: `🧩 ${skills[i + 1].name}`.slice(0, 48),
+          callback_data: buildSkillCallbackData(skills[i + 1].name, i + 1),
+        });
+      }
+      rows.push(row);
+    }
+
+    await this.apiClient.sendMessage({
+      botToken,
+      chatId,
+      topicId,
+      textHtml: lines.join("\n"),
+      replyMarkup: { inline_keyboard: rows },
+    });
+  }
+
+  private async handleMcpCommand(
+    botToken: string,
+    chatId: string,
+    topicId: number | null,
+  ): Promise<void> {
+    let servers: v2.McpServerStatus[];
+    try {
+      servers = await this.turnQueue.listMcpServerStatus();
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      await this.apiClient.sendMessage({
+        botToken,
+        chatId,
+        topicId,
+        textHtml: `❌ Không kiểm tra được MCP server: ${escapeTelegramHtml(msg)}`,
+      });
+      return;
+    }
+
+    if (servers.length === 0) {
+      await this.apiClient.sendMessage({
+        botToken,
+        chatId,
+        topicId,
+        textHtml: "ℹ️ Không có MCP server nào đang được nạp.",
+      });
+      return;
+    }
+
+    const lines = ["🔌 <b>Trạng thái MCP Servers</b>"];
+    for (const srv of servers) {
+      const toolCount = Object.keys(srv.tools || {}).length;
+      const runtime = srv.runtimeStatus ? String(srv.runtimeStatus) : "unknown";
+      const errNote = srv.toolsError ? ` — ⚠️ ${escapeTelegramHtml(truncateText(srv.toolsError, 100))}` : "";
+      lines.push(
+        `• <b>${escapeTelegramHtml(srv.name)}</b>: <code>${escapeTelegramHtml(runtime)}</code> · ${toolCount} tool${errNote}`,
+      );
+    }
+
+    await this.apiClient.sendMessage({
+      botToken,
+      chatId,
+      topicId,
+      textHtml: lines.join("\n"),
+    });
+  }
+
+  private async handleMemoryCommand(
+    botToken: string,
+    chatId: string,
+    topicId: number | null,
+  ): Promise<void> {
+    if (!this.memoryLoader) {
+      await this.apiClient.sendMessage({
+        botToken,
+        chatId,
+        topicId,
+        textHtml: "⚠️ Bộ nhớ dài hạn chưa được gắn vào bot service.",
+      });
+      return;
+    }
+    const memories = this.memoryLoader.readMemories();
+    const view = renderMemoryMessage("notes", memories.notes);
+    await this.apiClient.sendMessage({
+      botToken,
+      chatId,
+      topicId,
+      textHtml: view.textHtml,
+      replyMarkup: view.replyMarkup,
+    });
+  }
+
+  private async handleRememberCommand(
+    botToken: string,
+    chatId: string,
+    topicId: number | null,
+    threadKey: string,
+    rawText: string,
+  ): Promise<void> {
+    if (!this.memoryLoader) {
+      await this.apiClient.sendMessage({
+        botToken,
+        chatId,
+        topicId,
+        textHtml: "⚠️ Bộ nhớ dài hạn chưa được gắn vào bot service.",
+      });
+      return;
+    }
+    const noteText = rawText.replace(/^\/remember(?:@[A-Za-z0-9_]+)?\s*/i, "").trim();
+    if (!noteText) {
+      await this.apiClient.sendMessage({
+        botToken,
+        chatId,
+        topicId,
+        textHtml: "ℹ️ Cách dùng: <code>/remember nội dung cần ghi nhớ</code>",
+      });
+      return;
+    }
+
+    const entry = this.memoryLoader.appendNote(noteText);
+    this.auditStore.log({
+      kind: "memory.remember",
+      threadKey,
+      actor: "telegram-user",
+      summary: `Ghi nhanh vào notes.md: ${truncateText(noteText, 120)}`,
+    });
+    await this.apiClient.sendMessage({
+      botToken,
+      chatId,
+      topicId,
+      textHtml: `✅ Đã ghi vào <code>notes.md</code>:\n<code>${escapeTelegramHtml(entry)}</code>`,
+    });
+  }
+
+  private async handleLimitsCommand(
+    botToken: string,
+    chatId: string,
+    topicId: number | null,
+    warnThreshold: number,
+  ): Promise<void> {
+    if (!this.gatewayWatcher) {
+      await this.apiClient.sendMessage({
+        botToken,
+        chatId,
+        topicId,
+        textHtml: "⚠️ Gateway watcher chưa được gắn vào bot service.",
+      });
+      return;
+    }
+
+    const result = await this.gatewayWatcher.fetchLimits();
+    if (!result.ok) {
+      await this.apiClient.sendMessage({
+        botToken,
+        chatId,
+        topicId,
+        textHtml: `❌ Không lấy được quota từ Gateway: ${escapeTelegramHtml(result.error || "Offline")}`,
+      });
+      return;
+    }
+    if (result.entries.length === 0) {
+      await this.apiClient.sendMessage({
+        botToken,
+        chatId,
+        topicId,
+        textHtml: "ℹ️ Gateway chưa trả về thông tin quota nào.",
+      });
+      return;
+    }
+
+    const lines = ["📈 <b>Quota tài khoản AI Web</b>"];
+    for (const entry of result.entries) {
+      const pct = Math.round(entry.maxUsedPercent);
+      const isStatusIssue =
+        entry.status === "signed_out" || entry.status === "challenge" || entry.status === "error";
+      const warnMark = isStatusIssue || pct >= warnThreshold ? " ⚠️" : "";
+      lines.push(
+        `• <b>${escapeTelegramHtml(entry.providerId)}</b> (${escapeTelegramHtml(entry.profileName)}): <code>${escapeTelegramHtml(entry.status || "unknown")}</code> · đã dùng <b>${pct}%</b>${warnMark}`,
+      );
+    }
+
+    await this.apiClient.sendMessage({
+      botToken,
+      chatId,
+      topicId,
+      textHtml: lines.join("\n"),
+    });
   }
 
   private async runAssistantTurn(params: {
@@ -580,6 +1138,7 @@ export class TelegramBotService {
     topicTitle: string;
     promptText: string;
     localImages: string[];
+    skills?: TurnSkillInput[];
     replyToMessageId: number | null;
   }): Promise<void> {
     const thread = this.threadStore.getOrCreate(params.chatId, params.topicId, params.topicTitle);
@@ -616,6 +1175,7 @@ export class TelegramBotService {
         topicTitle: params.topicTitle,
         promptText: params.promptText,
         localImages: params.localImages,
+        skills: params.skills,
         onProgress: (evt) => {
           if (finished || !placeholderId) return;
           const now = Date.now();

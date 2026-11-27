@@ -1,6 +1,27 @@
 import type { SettingsStore } from "../config/settings-store.js";
 import type { AuditStore } from "../db/audit-store.js";
 
+export interface GatewayLimitWindow {
+  usedPercent?: number;
+  remainingPercent?: number;
+  label?: string;
+}
+
+export interface GatewayLimitEntry {
+  providerId: string;
+  profileId: string;
+  profileName: string;
+  status: string;
+  maxUsedPercent: number;
+  windows: GatewayLimitWindow[];
+}
+
+export interface GatewayLimitsResult {
+  ok: boolean;
+  entries: GatewayLimitEntry[];
+  error?: string;
+}
+
 export interface GatewayHealthSnapshot {
   checkedAt: string | null;
   online: boolean;
@@ -62,6 +83,57 @@ export class GatewayHealthWatcher {
     }
   }
 
+  async fetchLimits(): Promise<GatewayLimitsResult> {
+    const baseUrl = this.settingsStore.getInternal().gateway.baseUrl;
+    try {
+      const limitsRes = await this.fetchImpl(`${baseUrl}/v1/limits`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!limitsRes.ok) {
+        return { ok: false, entries: [], error: `HTTP ${limitsRes.status}` };
+      }
+      const limitsData = (await limitsRes.json()) as {
+        entries?: Array<{
+          providerId?: string;
+          profileId?: string;
+          profileName?: string;
+          status?: string;
+          windows?: Array<{ usedPercent?: number; remainingPercent?: number; label?: string }>;
+        }>;
+      };
+      const entries: GatewayLimitEntry[] = (limitsData.entries ?? []).map((entry) => {
+        const providerId = String(entry.providerId || "");
+        const profileId = String(entry.profileId || "default");
+        const profileName = String(entry.profileName || profileId);
+        const status = String(entry.status || "");
+        const windows = Array.isArray(entry.windows) ? entry.windows : [];
+        const maxUsedPercent = Math.max(
+          0,
+          ...windows.map((w) => {
+            if (typeof w.usedPercent === "number") return w.usedPercent;
+            if (typeof w.remainingPercent === "number") return 100 - w.remainingPercent;
+            return 0;
+          }),
+        );
+        return {
+          providerId,
+          profileId,
+          profileName,
+          status,
+          maxUsedPercent,
+          windows,
+        };
+      });
+      return { ok: true, entries };
+    } catch (err) {
+      return {
+        ok: false,
+        entries: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
   async pollOnce(): Promise<GatewayHealthSnapshot> {
     const settings = this.settingsStore.getInternal();
     const baseUrl = settings.gateway.baseUrl;
@@ -93,71 +165,44 @@ export class GatewayHealthWatcher {
       const profileIssues: GatewayHealthSnapshot["profileIssues"] = [];
       const limitWarnings: GatewayHealthSnapshot["limitWarnings"] = [];
 
-      try {
-        const limitsRes = await this.fetchImpl(`${baseUrl}/v1/limits`, {
-          signal: AbortSignal.timeout(5000),
-        });
-        if (limitsRes.ok) {
-          const limitsData = (await limitsRes.json()) as {
-            entries?: Array<{
-              providerId?: string;
-              profileId?: string;
-              profileName?: string;
-              status?: string;
-              windows?: Array<{ usedPercent?: number; remainingPercent?: number }>;
-            }>;
-          };
+      const limitsResult = await this.fetchLimits();
+      if (limitsResult.ok) {
+        const currentIssueKeys = new Set<string>();
+        for (const entry of limitsResult.entries) {
+          const { providerId, profileId, profileName, status: st, maxUsedPercent: maxUsed } = entry;
 
-          const currentIssueKeys = new Set<string>();
-          for (const entry of limitsData.entries ?? []) {
-            const providerId = String(entry.providerId || "");
-            const profileId = String(entry.profileId || "default");
-            const profileName = String(entry.profileName || profileId);
-            const st = String(entry.status || "");
-
-            if (st === "signed_out" || st === "challenge" || st === "error") {
-              profileIssues.push({ providerId, profileId, profileName, status: st });
-              const alertKey = `issue:${providerId}:${profileId}:${st}`;
-              currentIssueKeys.add(alertKey);
-              if (!this.alertedKeys.has(alertKey)) {
-                this.alertedKeys.add(alertKey);
-                await this.emitAlert(
-                  `Cảnh báo phiên Web AI (${providerId})`,
-                  `Profile "${profileName}" đang ở trạng thái: ${st}. Hãy mở codex-chatgpt-web để đăng nhập/xác minh lại.`,
-                );
-              }
-            }
-
-            const maxUsed = Math.max(
-              0,
-              ...(entry.windows ?? []).map((w) => {
-                if (typeof w.usedPercent === "number") return w.usedPercent;
-                if (typeof w.remainingPercent === "number") return 100 - w.remainingPercent;
-                return 0;
-              }),
-            );
-            if (maxUsed >= threshold) {
-              limitWarnings.push({ providerId, profileName, usedPercent: Math.round(maxUsed) });
-              const warnKey = `limit:${providerId}:${profileId}`;
-              currentIssueKeys.add(warnKey);
-              if (!this.alertedKeys.has(warnKey)) {
-                this.alertedKeys.add(warnKey);
-                await this.emitAlert(
-                  `Sắp chạm hạn mức ${providerId}`,
-                  `Profile "${profileName}" đã dùng ${Math.round(maxUsed)}% quota (ngưỡng cảnh báo ${threshold}%).`,
-                );
-              }
+          if (st === "signed_out" || st === "challenge" || st === "error") {
+            profileIssues.push({ providerId, profileId, profileName, status: st });
+            const alertKey = `issue:${providerId}:${profileId}:${st}`;
+            currentIssueKeys.add(alertKey);
+            if (!this.alertedKeys.has(alertKey)) {
+              this.alertedKeys.add(alertKey);
+              await this.emitAlert(
+                `Cảnh báo phiên Web AI (${providerId})`,
+                `Profile "${profileName}" đang ở trạng thái: ${st}. Hãy mở codex-chatgpt-web để đăng nhập/xác minh lại.`,
+              );
             }
           }
 
-          for (const oldKey of Array.from(this.alertedKeys)) {
-            if ((oldKey.startsWith("issue:") || oldKey.startsWith("limit:")) && !currentIssueKeys.has(oldKey)) {
-              this.alertedKeys.delete(oldKey);
+          if (maxUsed >= threshold) {
+            limitWarnings.push({ providerId, profileName, usedPercent: Math.round(maxUsed) });
+            const warnKey = `limit:${providerId}:${profileId}`;
+            currentIssueKeys.add(warnKey);
+            if (!this.alertedKeys.has(warnKey)) {
+              this.alertedKeys.add(warnKey);
+              await this.emitAlert(
+                `Sắp chạm hạn mức ${providerId}`,
+                `Profile "${profileName}" đã dùng ${Math.round(maxUsed)}% quota (ngưỡng cảnh báo ${threshold}%).`,
+              );
             }
           }
         }
-      } catch {
-        // Không làm hỏng health snapshot nếu endpoint /v1/limits tạm thời không có.
+
+        for (const oldKey of Array.from(this.alertedKeys)) {
+          if ((oldKey.startsWith("issue:") || oldKey.startsWith("limit:")) && !currentIssueKeys.has(oldKey)) {
+            this.alertedKeys.delete(oldKey);
+          }
+        }
       }
 
       this.snapshot = {
