@@ -25,6 +25,77 @@ const REPLY_TEXT_MAX_CHARS = 2000;
 const TELEGRAM_CALLBACK_MAX_BYTES = 64;
 
 type MemoryTab = "notes" | "profile" | "preferences";
+type InlineButton = { text: string; callback_data: string };
+type InlineKeyboardMarkup = { inline_keyboard: InlineButton[][] };
+
+const MENU_BACK_BUTTON: InlineButton = {
+  text: "◀️ Quay lại Menu",
+  callback_data: "cmd:menu",
+};
+
+function buildCommandMenuMarkup(): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [
+        { text: "📊 Trạng thái", callback_data: "cmd:status" },
+        { text: "📈 Quota", callback_data: "cmd:limits" },
+        { text: "🧵 Luồng", callback_data: "cmd:threads" },
+      ],
+      [
+        { text: "🧠 Đổi Model", callback_data: "cmd:model" },
+        { text: "💭 Thinking", callback_data: "cmd:thinking" },
+        { text: "🧩 Skills", callback_data: "cmd:skills" },
+      ],
+      [
+        { text: "🔌 MCP", callback_data: "cmd:mcp" },
+        { text: "📝 Bộ nhớ", callback_data: "cmd:memory" },
+        { text: "📌 Ghi nhớ", callback_data: "cmd:remember" },
+      ],
+      [
+        { text: "🆕 Phiên mới", callback_data: "cmd:new" },
+        { text: "⏹ Dừng lượt", callback_data: "cmd:stop" },
+        { text: "❓ Trợ giúp", callback_data: "cmd:help" },
+      ],
+    ],
+  };
+}
+
+function buildWelcomeHelpHtml(): string {
+  return [
+    "🤖 <b>Codex Personal Assistant đã sẵn sàng</b>",
+    "Bạn có thể nhắn yêu cầu bất kỳ, gửi ảnh/tài liệu, hoặc reply vào tin nhắn cũ để tiếp tục ngữ cảnh.",
+    "",
+    "<b>Lệnh nhanh:</b>",
+    "• /menu — Mở bảng nút bấm chọn nhanh lệnh",
+    "• /status — Xem trạng thái & lượt đang chạy",
+    "• /thinking — Chọn mức độ thinking (low/medium/high)",
+    "• /skills — Xem & gắn skill cho tin nhắn kế tiếp (hoặc gõ <code>$tên-skill</code>)",
+    "• /mcp — Trạng thái các MCP server",
+    "• /memory — Xem bộ nhớ trợ lý (notes, profile, preferences)",
+    "• /remember &lt;nội dung&gt; — Ghi nhớ nhanh vào notes.md",
+    "• /limits — Xem quota tài khoản AI Web",
+    "• /model — Chọn model AI cho luồng này",
+    "• /new — Tạo phiên hội thoại mới",
+    "• /threads — Xem danh sách luồng/Topic",
+    "• /stop — Dừng lượt đang chạy",
+  ].join("\n");
+}
+
+function extractChatContext(msg: Record<string, unknown> | undefined): {
+  chatId: string;
+  topicId: number | null;
+  messageId: number | null;
+} {
+  const chat = msg?.chat as { id?: number } | undefined;
+  const chatId = chat?.id !== undefined && chat?.id !== null ? String(chat.id) : "";
+  const topicId =
+    msg?.is_topic_message && Number.isInteger(msg.message_thread_id)
+      ? Number(msg.message_thread_id)
+      : null;
+  const rawMessageId = Number(msg?.message_id || 0);
+  const messageId = Number.isInteger(rawMessageId) && rawMessageId > 0 ? rawMessageId : null;
+  return { chatId, topicId, messageId };
+}
 
 function convertMarkdownToTelegramV2(markdown: string): string | null {
   try {
@@ -88,7 +159,9 @@ function renderMemoryMessage(tab: MemoryTab, content: string): { textHtml: strin
 
   return {
     textHtml: `${titles[tab]}\n<pre>${escapeTelegramHtml(body)}</pre>`,
-    replyMarkup: { inline_keyboard: [buttons] },
+    replyMarkup: {
+      inline_keyboard: [buttons, [MENU_BACK_BUTTON]],
+    },
   };
 }
 
@@ -212,19 +285,23 @@ export class TelegramBotService {
   }
 
   private async registerCommands(botToken: string): Promise<void> {
-    await this.apiClient.setMyCommands(botToken, [
-      { command: "status", description: "Xem trạng thái trợ lý & lượt chạy" },
-      { command: "thinking", description: "Chọn mức độ thinking (low/medium/high)" },
-      { command: "skills", description: "Xem & gắn skill cho tin kế tiếp" },
-      { command: "mcp", description: "Trạng thái các MCP server" },
-      { command: "memory", description: "Xem bộ nhớ trợ lý" },
-      { command: "remember", description: "Ghi nhớ nhanh vào notes.md" },
-      { command: "limits", description: "Xem quota tài khoản AI Web" },
-      { command: "model", description: "Đổi model AI cho luồng hiện tại" },
-      { command: "new", description: "Bắt đầu cuộc hội thoại mới" },
-      { command: "threads", description: "Danh sách các luồng/Topic" },
-      { command: "stop", description: "Dừng lượt xử lý đang chạy" },
-      { command: "help", description: "Hướng dẫn sử dụng" },
+    await Promise.allSettled([
+      this.apiClient.setMyCommands(botToken, [
+        { command: "menu", description: "Mở bảng nút bấm chọn nhanh lệnh" },
+        { command: "status", description: "Xem trạng thái trợ lý & lượt chạy" },
+        { command: "thinking", description: "Chọn mức độ thinking (low/medium/high)" },
+        { command: "skills", description: "Xem & gắn skill cho tin kế tiếp" },
+        { command: "mcp", description: "Trạng thái các MCP server" },
+        { command: "memory", description: "Xem bộ nhớ trợ lý" },
+        { command: "remember", description: "Ghi nhớ nhanh vào notes.md" },
+        { command: "limits", description: "Xem quota tài khoản AI Web" },
+        { command: "model", description: "Đổi model AI cho luồng hiện tại" },
+        { command: "new", description: "Bắt đầu cuộc hội thoại mới" },
+        { command: "threads", description: "Danh sách các luồng/Topic" },
+        { command: "stop", description: "Dừng lượt xử lý đang chạy" },
+        { command: "help", description: "Hướng dẫn sử dụng" },
+      ]),
+      this.apiClient.setChatMenuButton(botToken, { type: "commands" }),
     ]);
   }
 
@@ -441,11 +518,7 @@ export class TelegramBotService {
 
     if (prefix === "mdl") {
       const targetModel = data.slice("mdl:".length);
-      const chatId = String(msg?.chat?.id || "");
-      const topicId =
-        msg?.is_topic_message && Number.isInteger(msg.message_thread_id)
-          ? Number(msg.message_thread_id)
-          : null;
+      const { chatId, topicId, messageId } = extractChatContext(msg as Record<string, unknown> | undefined);
       const threadKey = buildThreadKey(chatId, topicId);
       const thread = this.threadStore.getOrCreate(chatId, topicId);
       const prevModel = thread.modelOverride || this.homeSync.resolveEffectiveModel(settings);
@@ -469,11 +542,11 @@ export class TelegramBotService {
           ? `Đã chọn ${display} (tạo phiên mới cho provider mới)`
           : `Đã chọn model: ${display}`,
       });
-      if ((cb.message as { message_id?: number } | undefined)?.message_id) {
+      if (messageId) {
         await this.apiClient.editMessageText({
           botToken,
           chatId,
-          messageId: Number((cb.message as { message_id: number }).message_id),
+          messageId,
           textHtml: `🧠 Đã đặt model cho luồng này: <b>${escapeTelegramHtml(display)}</b>${note}`,
           replyMarkup: { inline_keyboard: [] },
         });
@@ -483,11 +556,7 @@ export class TelegramBotService {
 
     if (prefix === "thk") {
       const targetEffort = data.slice("thk:".length);
-      const chatId = String(msg?.chat?.id || "");
-      const topicId =
-        msg?.is_topic_message && Number.isInteger(msg.message_thread_id)
-          ? Number(msg.message_thread_id)
-          : null;
+      const { chatId, topicId, messageId } = extractChatContext(msg as Record<string, unknown> | undefined);
       const threadKey = buildThreadKey(chatId, topicId);
       this.threadStore.getOrCreate(chatId, topicId);
       const normalized: ReasoningEffortLevel | null =
@@ -501,11 +570,11 @@ export class TelegramBotService {
         callbackQueryId: cbId,
         text: `Đã đặt mức thinking: ${display}`,
       });
-      if ((cb.message as { message_id?: number } | undefined)?.message_id) {
+      if (messageId) {
         await this.apiClient.editMessageText({
           botToken,
           chatId,
-          messageId: Number((cb.message as { message_id: number }).message_id),
+          messageId,
           textHtml: `🧠 Đã đặt mức thinking cho luồng này: <b>${escapeTelegramHtml(display)}</b>`,
           replyMarkup: { inline_keyboard: [] },
         });
@@ -514,11 +583,7 @@ export class TelegramBotService {
     }
 
     if (prefix === "sk") {
-      const chatId = String(msg?.chat?.id || "");
-      const topicId =
-        msg?.is_topic_message && Number.isInteger(msg.message_thread_id)
-          ? Number(msg.message_thread_id)
-          : null;
+      const { chatId, topicId } = extractChatContext(msg as Record<string, unknown> | undefined);
       const threadKey = buildThreadKey(chatId, topicId);
       const selector = data.slice("sk:".length);
       const skill = await this.resolveSkillSelector(threadKey, selector);
@@ -552,8 +617,7 @@ export class TelegramBotService {
     }
 
     if (prefix === "mem") {
-      const chatId = String(msg?.chat?.id || "");
-      const messageId = Number((cb.message as { message_id?: number } | undefined)?.message_id || 0);
+      const { chatId, messageId } = extractChatContext(msg as Record<string, unknown> | undefined);
       if (!this.memoryLoader) {
         await this.apiClient.answerCallbackQuery({
           botToken,
@@ -576,6 +640,21 @@ export class TelegramBotService {
           replyMarkup: view.replyMarkup,
         });
       }
+      return;
+    }
+
+    if (prefix === "cmd") {
+      const { chatId, topicId, messageId } = extractChatContext(msg as Record<string, unknown> | undefined);
+      if (!chatId) return;
+      await this.handleMenuCommandCallback({
+        botToken,
+        cbId,
+        chatId,
+        topicId,
+        messageId,
+        commandName: action,
+        settings,
+      });
     }
   }
 
@@ -800,6 +879,184 @@ export class TelegramBotService {
     return selected;
   }
 
+  private async deliverMenuView(params: {
+    botToken: string;
+    chatId: string;
+    topicId: number | null;
+    editMessageId?: number | null;
+    textHtml: string;
+    replyMarkup?: unknown;
+  }): Promise<void> {
+    if (params.editMessageId) {
+      await this.apiClient.editMessageText({
+        botToken: params.botToken,
+        chatId: params.chatId,
+        messageId: params.editMessageId,
+        textHtml: params.textHtml,
+        replyMarkup: params.replyMarkup ?? { inline_keyboard: [[MENU_BACK_BUTTON]] },
+      });
+      return;
+    }
+    await this.apiClient.sendMessage({
+      botToken: params.botToken,
+      chatId: params.chatId,
+      topicId: params.topicId,
+      textHtml: params.textHtml,
+      ...(params.replyMarkup !== undefined ? { replyMarkup: params.replyMarkup } : {}),
+    });
+  }
+
+  private async handleMenuCommandCallback(params: {
+    botToken: string;
+    cbId: string;
+    chatId: string;
+    topicId: number | null;
+    messageId: number | null;
+    commandName: string;
+    settings: ReturnType<SettingsStore["getInternal"]>;
+  }): Promise<void> {
+    const { botToken, cbId, chatId, topicId, messageId, commandName, settings } = params;
+    const thread = this.threadStore.getOrCreate(chatId, topicId);
+
+    if (commandName === "menu") {
+      await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
+      await this.handleMenuCommand(botToken, chatId, topicId, messageId);
+      return;
+    }
+
+    if (commandName === "help") {
+      await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
+      await this.deliverMenuView({
+        botToken,
+        chatId,
+        topicId,
+        editMessageId: messageId,
+        textHtml: buildWelcomeHelpHtml(),
+        replyMarkup: buildCommandMenuMarkup(),
+      });
+      return;
+    }
+
+    if (commandName === "new") {
+      this.threadStore.resetSession(thread.threadKey);
+      await this.apiClient.answerCallbackQuery({
+        botToken,
+        callbackQueryId: cbId,
+        text: "🆕 Đã tạo phiên hội thoại mới cho luồng này.",
+      });
+      await this.deliverMenuView({
+        botToken,
+        chatId,
+        topicId,
+        editMessageId: messageId,
+        textHtml: "🆕 Đã tạo phiên hội thoại mới cho luồng này.",
+        replyMarkup: { inline_keyboard: [[MENU_BACK_BUTTON]] },
+      });
+      return;
+    }
+
+    if (commandName === "stop") {
+      const stopped = await this.turnQueue.interruptByThreadKey(thread.threadKey);
+      await this.apiClient.answerCallbackQuery({
+        botToken,
+        callbackQueryId: cbId,
+        text: stopped
+          ? "⏹ Đã gửi yêu cầu dừng lượt hiện tại."
+          : "ℹ️ Không có lượt nào đang chạy trong luồng này.",
+      });
+      return;
+    }
+
+    if (commandName === "status") {
+      await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
+      await this.handleStatusCommand(botToken, chatId, topicId, thread, settings, messageId);
+      return;
+    }
+
+    if (commandName === "threads") {
+      await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
+      await this.handleThreadsCommand(botToken, chatId, topicId, messageId);
+      return;
+    }
+
+    if (commandName === "model") {
+      await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
+      await this.handleModelCommand(botToken, chatId, topicId, settings, messageId);
+      return;
+    }
+
+    if (commandName === "thinking") {
+      await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
+      await this.handleThinkingCommand(botToken, chatId, topicId, thread, settings, messageId);
+      return;
+    }
+
+    if (commandName === "skills") {
+      await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
+      await this.handleSkillsCommand(botToken, chatId, topicId, thread.threadKey, messageId);
+      return;
+    }
+
+    if (commandName === "mcp") {
+      await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
+      await this.handleMcpCommand(botToken, chatId, topicId, messageId);
+      return;
+    }
+
+    if (commandName === "memory") {
+      await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
+      await this.handleMemoryCommand(botToken, chatId, topicId, messageId);
+      return;
+    }
+
+    if (commandName === "remember") {
+      await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
+      await this.handleRememberCommand(
+        botToken,
+        chatId,
+        topicId,
+        thread.threadKey,
+        "/remember",
+        messageId,
+      );
+      return;
+    }
+
+    if (commandName === "limits") {
+      await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
+      await this.handleLimitsCommand(
+        botToken,
+        chatId,
+        topicId,
+        settings.gateway.limitWarnThresholdPercent,
+        messageId,
+      );
+      return;
+    }
+
+    await this.apiClient.answerCallbackQuery({
+      botToken,
+      callbackQueryId: cbId,
+      text: "Lệnh menu không hợp lệ.",
+    });
+  }
+
+  private async handleMenuCommand(
+    botToken: string,
+    chatId: string,
+    topicId: number | null,
+    editMessageId: number | null = null,
+  ): Promise<void> {
+    await this.deliverMenuView({
+      botToken,
+      chatId,
+      topicId,
+      editMessageId,
+      textHtml: "🧭 <b>Menu lệnh nhanh</b>\n<i>Chọn một chức năng bên dưới:</i>",
+      replyMarkup: buildCommandMenuMarkup(),
+    });
+  }
+
   private async handleSlashCommand(
     botToken: string,
     chatId: string,
@@ -811,28 +1068,18 @@ export class TelegramBotService {
     const thread = this.threadStore.getOrCreate(chatId, topicId, topicTitle);
     const settings = this.settingsStore.getInternal();
 
+    if (cmd === "/menu") {
+      await this.handleMenuCommand(botToken, chatId, topicId);
+      return true;
+    }
+
     if (cmd === "/start" || cmd === "/help") {
       await this.apiClient.sendMessage({
         botToken,
         chatId,
         topicId,
-        textHtml: [
-          "🤖 <b>Codex Personal Assistant đã sẵn sàng</b>",
-          "Bạn có thể nhắn yêu cầu bất kỳ, gửi ảnh/tài liệu, hoặc reply vào tin nhắn cũ để tiếp tục ngữ cảnh.",
-          "",
-          "<b>Lệnh nhanh:</b>",
-          "• /status — Xem trạng thái & lượt đang chạy",
-          "• /thinking — Chọn mức độ thinking (low/medium/high)",
-          "• /skills — Xem & gắn skill cho tin nhắn kế tiếp (hoặc gõ <code>$tên-skill</code>)",
-          "• /mcp — Trạng thái các MCP server",
-          "• /memory — Xem bộ nhớ trợ lý (notes, profile, preferences)",
-          "• /remember &lt;nội dung&gt; — Ghi nhớ nhanh vào notes.md",
-          "• /limits — Xem quota tài khoản AI Web",
-          "• /model — Chọn model AI cho luồng này",
-          "• /new — Tạo phiên hội thoại mới",
-          "• /threads — Xem danh sách luồng/Topic",
-          "• /stop — Dừng lượt đang chạy",
-        ].join("\n"),
+        textHtml: buildWelcomeHelpHtml(),
+        replyMarkup: buildCommandMenuMarkup(),
       });
       return true;
     }
@@ -862,65 +1109,17 @@ export class TelegramBotService {
     }
 
     if (cmd === "/status") {
-      const active = this.turnQueue.getActiveTurnsSnapshot();
-      const currentModel = thread.modelOverride || this.homeSync.resolveEffectiveModel(settings);
-      const currentEffort = thread.reasoningEffort ?? settings.gateway.reasoningEffort;
-      const effortSuffix = thread.reasoningEffort ? "riêng cho luồng" : "mặc định hệ thống";
-      const lines = [
-        "📊 <b>Trạng thái Trợ lý</b>",
-        `• Luồng: <code>${escapeTelegramHtml(thread.threadKey)}</code>`,
-        `• Model hiện tại: <code>${escapeTelegramHtml(currentModel)}</code>`,
-        `• Mức thinking: <code>${escapeTelegramHtml(currentEffort)}</code> (${effortSuffix})`,
-        `• Số lượt đang chạy: <b>${active.length}</b>`,
-      ];
-      for (const item of active) {
-        lines.push(`  ▸ <code>${escapeTelegramHtml(item.threadKey)}</code> (${escapeTelegramHtml(item.statusLine)})`);
-      }
-      await this.apiClient.sendMessage({
-        botToken,
-        chatId,
-        topicId,
-        textHtml: lines.join("\n"),
-      });
+      await this.handleStatusCommand(botToken, chatId, topicId, thread, settings);
       return true;
     }
 
     if (cmd === "/threads") {
-      const list = this.threadStore.listAll().slice(0, 10);
-      const lines = ["🧵 <b>Các luồng gần đây</b>"];
-      for (const item of list) {
-        lines.push(
-          `• <b>${escapeTelegramHtml(item.title || item.threadKey)}</b> — <code>${escapeTelegramHtml(item.threadKey)}</code>`,
-        );
-      }
-      await this.apiClient.sendMessage({
-        botToken,
-        chatId,
-        topicId,
-        textHtml: lines.join("\n"),
-      });
+      await this.handleThreadsCommand(botToken, chatId, topicId);
       return true;
     }
 
     if (cmd === "/model") {
-      const models = this.homeSync.readGatewayCatalog(settings.gateway.allowM365Copilot);
-      const rows: Array<Array<{ text: string; callback_data: string }>> = [];
-      for (const m of models.slice(0, 12)) {
-        rows.push([
-          {
-            text: `${m.displayName} (${m.slug})`,
-            callback_data: `mdl:${m.slug}`,
-          },
-        ]);
-      }
-      rows.push([{ text: "🔄 Dùng mặc định hệ thống", callback_data: "mdl:__default__" }]);
-      await this.apiClient.sendMessage({
-        botToken,
-        chatId,
-        topicId,
-        textHtml: "🧠 <b>Chọn model cho luồng này:</b>",
-        replyMarkup: { inline_keyboard: rows },
-      });
+      await this.handleModelCommand(botToken, chatId, topicId, settings);
       return true;
     }
 
@@ -957,12 +1156,106 @@ export class TelegramBotService {
     return false;
   }
 
+  private async handleStatusCommand(
+    botToken: string,
+    chatId: string,
+    topicId: number | null,
+    thread: ReturnType<ThreadStore["getOrCreate"]>,
+    settings: ReturnType<SettingsStore["getInternal"]>,
+    editMessageId: number | null = null,
+  ): Promise<void> {
+    const active = this.turnQueue.getActiveTurnsSnapshot();
+    const currentModel = thread.modelOverride || this.homeSync.resolveEffectiveModel(settings);
+    const currentEffort = thread.reasoningEffort ?? settings.gateway.reasoningEffort;
+    const effortSuffix = thread.reasoningEffort ? "riêng cho luồng" : "mặc định hệ thống";
+    const lines = [
+      "📊 <b>Trạng thái Trợ lý</b>",
+      `• Luồng: <code>${escapeTelegramHtml(thread.threadKey)}</code>`,
+      `• Model hiện tại: <code>${escapeTelegramHtml(currentModel)}</code>`,
+      `• Mức thinking: <code>${escapeTelegramHtml(currentEffort)}</code> (${effortSuffix})`,
+      `• Số lượt đang chạy: <b>${active.length}</b>`,
+    ];
+    for (const item of active) {
+      lines.push(`  ▸ <code>${escapeTelegramHtml(item.threadKey)}</code> (${escapeTelegramHtml(item.statusLine)})`);
+    }
+    await this.deliverMenuView({
+      botToken,
+      chatId,
+      topicId,
+      editMessageId,
+      textHtml: lines.join("\n"),
+      replyMarkup: {
+        inline_keyboard: [
+          [
+            { text: "🔄 Làm mới", callback_data: "cmd:status" },
+            MENU_BACK_BUTTON,
+          ],
+        ],
+      },
+    });
+  }
+
+  private async handleThreadsCommand(
+    botToken: string,
+    chatId: string,
+    topicId: number | null,
+    editMessageId: number | null = null,
+  ): Promise<void> {
+    const list = this.threadStore.listAll().slice(0, 10);
+    const lines = ["🧵 <b>Các luồng gần đây</b>"];
+    for (const item of list) {
+      lines.push(
+        `• <b>${escapeTelegramHtml(item.title || item.threadKey)}</b> — <code>${escapeTelegramHtml(item.threadKey)}</code>`,
+      );
+    }
+    await this.deliverMenuView({
+      botToken,
+      chatId,
+      topicId,
+      editMessageId,
+      textHtml: lines.join("\n"),
+      replyMarkup: {
+        inline_keyboard: [[MENU_BACK_BUTTON]],
+      },
+    });
+  }
+
+  private async handleModelCommand(
+    botToken: string,
+    chatId: string,
+    topicId: number | null,
+    settings: ReturnType<SettingsStore["getInternal"]>,
+    editMessageId: number | null = null,
+  ): Promise<void> {
+    const models = this.homeSync.readGatewayCatalog(settings.gateway.allowM365Copilot);
+    const rows: InlineButton[][] = [];
+    for (const m of models.slice(0, 12)) {
+      rows.push([
+        {
+          text: `${m.displayName} (${m.slug})`,
+          callback_data: `mdl:${m.slug}`,
+        },
+      ]);
+    }
+    rows.push([{ text: "🔄 Dùng mặc định hệ thống", callback_data: "mdl:__default__" }]);
+    rows.push([MENU_BACK_BUTTON]);
+    await this.deliverMenuView({
+      botToken,
+      chatId,
+      topicId,
+      editMessageId,
+      textHtml: "🧠 <b>Chọn model cho luồng này:</b>",
+      replyMarkup: { inline_keyboard: rows },
+    });
+  }
+
   private async handleThinkingCommand(
     botToken: string,
     chatId: string,
     topicId: number | null,
     thread: ReturnType<ThreadStore["getOrCreate"]>,
     settings: ReturnType<SettingsStore["getInternal"]>,
+    editMessageId: number | null = null,
   ): Promise<void> {
     const currentModel = thread.modelOverride || this.homeSync.resolveEffectiveModel(settings);
     const catalog = this.homeSync.readGatewayCatalog(settings.gateway.allowM365Copilot);
@@ -985,10 +1278,11 @@ export class TelegramBotService {
       callback_data: `thk:${lvl}`,
     }));
 
-    await this.apiClient.sendMessage({
+    await this.deliverMenuView({
       botToken,
       chatId,
       topicId,
+      editMessageId,
       textHtml: [
         "🧠 <b>Chọn mức độ thinking cho luồng này:</b>",
         `• Model: <code>${escapeTelegramHtml(currentModel)}</code>`,
@@ -1003,6 +1297,7 @@ export class TelegramBotService {
               callback_data: "thk:__default__",
             },
           ],
+          [MENU_BACK_BUTTON],
         ],
       },
     });
@@ -1013,26 +1308,29 @@ export class TelegramBotService {
     chatId: string,
     topicId: number | null,
     threadKey: string,
+    editMessageId: number | null = null,
   ): Promise<void> {
     let skills: v2.SkillMetadata[];
     try {
       skills = sortEnabledSkills(await this.turnQueue.listWorkspaceSkills(true));
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      await this.apiClient.sendMessage({
+      await this.deliverMenuView({
         botToken,
         chatId,
         topicId,
+        editMessageId,
         textHtml: `❌ Không lấy được danh sách skill từ Codex: ${escapeTelegramHtml(msg)}`,
       });
       return;
     }
 
     if (skills.length === 0) {
-      await this.apiClient.sendMessage({
+      await this.deliverMenuView({
         botToken,
         chatId,
         topicId,
+        editMessageId,
         textHtml: "ℹ️ Hiện chưa có skill nào đang bật.",
       });
       return;
@@ -1066,9 +1364,9 @@ export class TelegramBotService {
       for (const s of systemSkills) lines.push(formatSkillLine(s));
     }
 
-    const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+    const rows: InlineButton[][] = [];
     for (let i = 0; i < skills.length; i += 2) {
-      const row: Array<{ text: string; callback_data: string }> = [
+      const row: InlineButton[] = [
         {
           text: `🧩 ${skills[i].name}`.slice(0, 48),
           callback_data: buildSkillCallbackData(skills[i].name, i),
@@ -1082,11 +1380,13 @@ export class TelegramBotService {
       }
       rows.push(row);
     }
+    rows.push([MENU_BACK_BUTTON]);
 
-    await this.apiClient.sendMessage({
+    await this.deliverMenuView({
       botToken,
       chatId,
       topicId,
+      editMessageId,
       textHtml: lines.join("\n"),
       replyMarkup: { inline_keyboard: rows },
     });
@@ -1096,26 +1396,29 @@ export class TelegramBotService {
     botToken: string,
     chatId: string,
     topicId: number | null,
+    editMessageId: number | null = null,
   ): Promise<void> {
     let servers: v2.McpServerStatus[];
     try {
       servers = await this.turnQueue.listMcpServerStatus();
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      await this.apiClient.sendMessage({
+      await this.deliverMenuView({
         botToken,
         chatId,
         topicId,
+        editMessageId,
         textHtml: `❌ Không kiểm tra được MCP server: ${escapeTelegramHtml(msg)}`,
       });
       return;
     }
 
     if (servers.length === 0) {
-      await this.apiClient.sendMessage({
+      await this.deliverMenuView({
         botToken,
         chatId,
         topicId,
+        editMessageId,
         textHtml: "ℹ️ Không có MCP server nào đang được nạp.",
       });
       return;
@@ -1131,11 +1434,20 @@ export class TelegramBotService {
       );
     }
 
-    await this.apiClient.sendMessage({
+    await this.deliverMenuView({
       botToken,
       chatId,
       topicId,
+      editMessageId,
       textHtml: lines.join("\n"),
+      replyMarkup: {
+        inline_keyboard: [
+          [
+            { text: "🔄 Làm mới", callback_data: "cmd:mcp" },
+            MENU_BACK_BUTTON,
+          ],
+        ],
+      },
     });
   }
 
@@ -1143,22 +1455,25 @@ export class TelegramBotService {
     botToken: string,
     chatId: string,
     topicId: number | null,
+    editMessageId: number | null = null,
   ): Promise<void> {
     if (!this.memoryLoader) {
-      await this.apiClient.sendMessage({
+      await this.deliverMenuView({
         botToken,
         chatId,
         topicId,
+        editMessageId,
         textHtml: "⚠️ Bộ nhớ dài hạn chưa được gắn vào bot service.",
       });
       return;
     }
     const memories = this.memoryLoader.readMemories();
     const view = renderMemoryMessage("notes", memories.notes);
-    await this.apiClient.sendMessage({
+    await this.deliverMenuView({
       botToken,
       chatId,
       topicId,
+      editMessageId,
       textHtml: view.textHtml,
       replyMarkup: view.replyMarkup,
     });
@@ -1170,22 +1485,25 @@ export class TelegramBotService {
     topicId: number | null,
     threadKey: string,
     rawText: string,
+    editMessageId: number | null = null,
   ): Promise<void> {
     if (!this.memoryLoader) {
-      await this.apiClient.sendMessage({
+      await this.deliverMenuView({
         botToken,
         chatId,
         topicId,
+        editMessageId,
         textHtml: "⚠️ Bộ nhớ dài hạn chưa được gắn vào bot service.",
       });
       return;
     }
     const noteText = rawText.replace(/^\/remember(?:@[A-Za-z0-9_]+)?\s*/i, "").trim();
     if (!noteText) {
-      await this.apiClient.sendMessage({
+      await this.deliverMenuView({
         botToken,
         chatId,
         topicId,
+        editMessageId,
         textHtml: "ℹ️ Cách dùng: <code>/remember nội dung cần ghi nhớ</code>",
       });
       return;
@@ -1211,12 +1529,14 @@ export class TelegramBotService {
     chatId: string,
     topicId: number | null,
     warnThreshold: number,
+    editMessageId: number | null = null,
   ): Promise<void> {
     if (!this.gatewayWatcher) {
-      await this.apiClient.sendMessage({
+      await this.deliverMenuView({
         botToken,
         chatId,
         topicId,
+        editMessageId,
         textHtml: "⚠️ Gateway watcher chưa được gắn vào bot service.",
       });
       return;
@@ -1224,19 +1544,21 @@ export class TelegramBotService {
 
     const result = await this.gatewayWatcher.fetchLimits();
     if (!result.ok) {
-      await this.apiClient.sendMessage({
+      await this.deliverMenuView({
         botToken,
         chatId,
         topicId,
+        editMessageId,
         textHtml: `❌ Không lấy được quota từ Gateway: ${escapeTelegramHtml(result.error || "Offline")}`,
       });
       return;
     }
     if (result.entries.length === 0) {
-      await this.apiClient.sendMessage({
+      await this.deliverMenuView({
         botToken,
         chatId,
         topicId,
+        editMessageId,
         textHtml: "ℹ️ Gateway chưa trả về thông tin quota nào.",
       });
       return;
@@ -1261,11 +1583,20 @@ export class TelegramBotService {
       );
     }
 
-    await this.apiClient.sendMessage({
+    await this.deliverMenuView({
       botToken,
       chatId,
       topicId,
+      editMessageId,
       textHtml: lines.join("\n"),
+      replyMarkup: {
+        inline_keyboard: [
+          [
+            { text: "🔄 Làm mới", callback_data: "cmd:limits" },
+            MENU_BACK_BUTTON,
+          ],
+        ],
+      },
     });
   }
 

@@ -122,6 +122,21 @@ export class TelegramApiClient {
     return this.callApi(botToken, "setMyCommands", { commands });
   }
 
+  async setChatMenuButton(
+    botToken: string,
+    menuButton:
+      | { type: "commands" }
+      | { type: "default" }
+      | { type: "web_app"; text: string; web_app: { url: string } } = { type: "commands" },
+    chatId?: string,
+  ): Promise<TelegramApiResult<boolean>> {
+    const payload: Record<string, unknown> = { menu_button: menuButton };
+    if (chatId) {
+      payload.chat_id = String(chatId);
+    }
+    return this.callApi(botToken, "setChatMenuButton", payload);
+  }
+
   async getUpdates(params: {
     botToken: string;
     offset?: number;

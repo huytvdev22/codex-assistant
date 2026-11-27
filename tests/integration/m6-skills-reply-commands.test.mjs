@@ -244,6 +244,9 @@ test("M6: /skills, chọn skill 1 lần, $skill, reply context (quote + tệp + 
     if (strUrl.includes("api.telegram.org/file/bot")) {
       return new Response(Buffer.from([0xff, 0xd8, 0xff, 0xd9]), { status: 200 });
     }
+    if (strUrl.includes("api.telegram.org") && strUrl.endsWith("/getUpdates")) {
+      return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+    }
     if (strUrl.includes("api.telegram.org")) {
       const body = init?.body ? JSON.parse(String(init.body)) : {};
       sentTelegramCalls.push({ url: strUrl, body });
@@ -445,6 +448,139 @@ test("M6: /skills, chọn skill 1 lần, $skill, reply context (quote + tệp + 
     assert.ok(limitsMsg.text.includes("gemini"));
     assert.ok(limitsMsg.text.includes("90%"));
     assert.ok(limitsMsg.text.includes("⚠️"));
+
+    // 7. Inline Menu (/menu, /start, setChatMenuButton, setMyCommands, cmd:*)
+    botService.start();
+    await waitFor(() => sentTelegramCalls.some((c) => c.url.endsWith("/setChatMenuButton")));
+    botService.stop();
+
+    const setCmdCall = sentTelegramCalls.find((c) => c.url.endsWith("/setMyCommands"));
+    const setMenuBtnCall = sentTelegramCalls.find((c) => c.url.endsWith("/setChatMenuButton"));
+    assert.ok(setCmdCall);
+    assert.equal(setCmdCall.body.commands[0].command, "menu");
+    assert.ok(setMenuBtnCall);
+    assert.deepEqual(setMenuBtnCall.body.menu_button, { type: "commands" });
+
+    await botService.handleUpdate({
+      update_id: 10,
+      message: { ...topicMsgBase, message_id: 107, text: "/menu" },
+    });
+    const menuMsg = sentTelegramCalls.at(-1).body;
+    assert.ok(menuMsg.text.includes("Menu lệnh nhanh"));
+    const allMenuCallbacks = menuMsg.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+    for (const expected of [
+      "cmd:status",
+      "cmd:limits",
+      "cmd:threads",
+      "cmd:model",
+      "cmd:thinking",
+      "cmd:skills",
+      "cmd:mcp",
+      "cmd:memory",
+      "cmd:remember",
+      "cmd:new",
+      "cmd:stop",
+      "cmd:help",
+    ]) {
+      assert.ok(allMenuCallbacks.includes(expected), `Thiếu nút ${expected}`);
+    }
+
+    await botService.handleUpdate({
+      update_id: 11,
+      message: { ...topicMsgBase, message_id: 108, text: "/start" },
+    });
+    const startMsg = sentTelegramCalls.at(-1).body;
+    assert.ok(startMsg.text.includes("/menu"));
+    assert.equal(startMsg.reply_markup.inline_keyboard.length, 4);
+
+    await botService.handleUpdate({
+      update_id: 12,
+      callback_query: {
+        id: "cb_cmd_status",
+        from: { id: 888 },
+        data: "cmd:status",
+        message: { chat: { id: 777 }, message_thread_id: 42, is_topic_message: true, message_id: 107 },
+      },
+    });
+    const statusEdit = sentTelegramCalls.at(-1);
+    assert.ok(statusEdit.url.endsWith("/editMessageText"));
+    assert.equal(statusEdit.body.message_id, 107);
+    assert.ok(statusEdit.body.text.includes("Trạng thái Trợ lý"));
+    assert.deepEqual(
+      statusEdit.body.reply_markup.inline_keyboard[0].map((b) => b.callback_data),
+      ["cmd:status", "cmd:menu"],
+    );
+
+    await botService.handleUpdate({
+      update_id: 13,
+      callback_query: {
+        id: "cb_cmd_remember",
+        from: { id: 888 },
+        data: "cmd:remember",
+        message: { chat: { id: 777 }, message_thread_id: 42, is_topic_message: true, message_id: 107 },
+      },
+    });
+    const rememberEdit = sentTelegramCalls.at(-1);
+    assert.ok(rememberEdit.url.endsWith("/editMessageText"));
+    assert.ok(rememberEdit.body.text.includes("/remember"));
+    assert.equal(rememberEdit.body.reply_markup.inline_keyboard[0][0].callback_data, "cmd:menu");
+
+    await botService.handleUpdate({
+      update_id: 14,
+      callback_query: {
+        id: "cb_cmd_limits",
+        from: { id: 888 },
+        data: "cmd:limits",
+        message: { chat: { id: 777 }, message_thread_id: 42, is_topic_message: true, message_id: 107 },
+      },
+    });
+    const limitsEdit = sentTelegramCalls.at(-1);
+    assert.ok(limitsEdit.url.endsWith("/editMessageText"));
+    assert.ok(limitsEdit.body.text.includes("Quota tài khoản AI Web"));
+    assert.deepEqual(
+      limitsEdit.body.reply_markup.inline_keyboard[0].map((b) => b.callback_data),
+      ["cmd:limits", "cmd:menu"],
+    );
+
+    await botService.handleUpdate({
+      update_id: 15,
+      callback_query: {
+        id: "cb_cmd_back",
+        from: { id: 888 },
+        data: "cmd:menu",
+        message: { chat: { id: 777 }, message_thread_id: 42, is_topic_message: true, message_id: 107 },
+      },
+    });
+    const backEdit = sentTelegramCalls.at(-1);
+    assert.ok(backEdit.url.endsWith("/editMessageText"));
+    assert.ok(backEdit.body.text.includes("Menu lệnh nhanh"));
+    assert.equal(backEdit.body.reply_markup.inline_keyboard.length, 4);
+
+    threadStore.setCodexThreadId("777:topic:42", "thr_reset_me");
+    await botService.handleUpdate({
+      update_id: 16,
+      callback_query: {
+        id: "cb_cmd_new",
+        from: { id: 888 },
+        data: "cmd:new",
+        message: { chat: { id: 777 }, message_thread_id: 42, is_topic_message: true, message_id: 107 },
+      },
+    });
+    assert.equal(threadStore.getByKey("777:topic:42")?.codexThreadId, null);
+    assert.ok(sentTelegramCalls.at(-1).body.text.includes("phiên hội thoại mới"));
+
+    await botService.handleUpdate({
+      update_id: 17,
+      callback_query: {
+        id: "cb_cmd_stop",
+        from: { id: 888 },
+        data: "cmd:stop",
+        message: { chat: { id: 777 }, message_thread_id: 42, is_topic_message: true, message_id: 107 },
+      },
+    });
+    const stopAnswer = sentTelegramCalls.at(-1);
+    assert.ok(stopAnswer.url.endsWith("/answerCallbackQuery"));
+    assert.ok(stopAnswer.body.text.includes("Không có lượt nào"));
   } finally {
     await codexClient.stop();
     db.close();
