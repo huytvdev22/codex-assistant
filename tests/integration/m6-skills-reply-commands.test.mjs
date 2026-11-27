@@ -209,13 +209,26 @@ test("M6: /skills, chọn skill 1 lần, $skill, reply context (quote + tệp + 
     if (strUrl.includes("/v1/limits")) {
       return new Response(
         JSON.stringify({
-          entries: [
+          object: "list",
+          data: [
+            {
+              providerId: "ai-studio",
+              profileId: "default",
+              profileName: "Default",
+              support: "unsupported",
+              status: "unsupported",
+              buckets: [],
+            },
             {
               providerId: "gemini",
               profileId: "main",
               profileName: "Main",
-              status: "ready",
-              windows: [{ usedPercent: 90 }],
+              isActive: true,
+              support: "supported",
+              status: "ok",
+              planName: "Gemini Pro",
+              rawSummary: "Current usage: 90% used",
+              buckets: [{ label: "Current usage", percentUsed: 90 }],
             },
           ],
         }),

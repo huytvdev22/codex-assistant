@@ -1242,14 +1242,22 @@ export class TelegramBotService {
       return;
     }
 
+    const supportedEntries = result.entries.filter((e) => e.support !== "unsupported");
+    const displayEntries = supportedEntries.length > 0 ? supportedEntries : result.entries;
+
     const lines = ["📈 <b>Quota tài khoản AI Web</b>"];
-    for (const entry of result.entries) {
+    for (const entry of displayEntries) {
       const pct = Math.round(entry.maxUsedPercent);
       const isStatusIssue =
         entry.status === "signed_out" || entry.status === "challenge" || entry.status === "error";
       const warnMark = isStatusIssue || pct >= warnThreshold ? " ⚠️" : "";
+      const activeBadge = entry.isActive ? " 🟢" : "";
+      const planBadge = entry.planName ? ` · <i>${escapeTelegramHtml(entry.planName)}</i>` : "";
+      const detail = entry.rawSummary
+        ? escapeTelegramHtml(entry.rawSummary)
+        : `<code>${escapeTelegramHtml(entry.status || "unknown")}</code> · đã dùng <b>${pct}%</b>`;
       lines.push(
-        `• <b>${escapeTelegramHtml(entry.providerId)}</b> (${escapeTelegramHtml(entry.profileName)}): <code>${escapeTelegramHtml(entry.status || "unknown")}</code> · đã dùng <b>${pct}%</b>${warnMark}`,
+        `• <b>${escapeTelegramHtml(entry.providerId)}</b> (${escapeTelegramHtml(entry.profileName)}${planBadge})${activeBadge}${warnMark}\n  ${detail}`,
       );
     }
 

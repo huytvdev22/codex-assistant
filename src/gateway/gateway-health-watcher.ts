@@ -4,7 +4,9 @@ import type { AuditStore } from "../db/audit-store.js";
 export interface GatewayLimitWindow {
   usedPercent?: number;
   remainingPercent?: number;
+  percentUsed?: number | null;
   label?: string;
+  resetText?: string;
 }
 
 export interface GatewayLimitEntry {
@@ -12,6 +14,10 @@ export interface GatewayLimitEntry {
   profileId: string;
   profileName: string;
   status: string;
+  isActive?: boolean;
+  support?: string;
+  planName?: string | null;
+  rawSummary?: string | null;
   maxUsedPercent: number;
   windows: GatewayLimitWindow[];
 }
@@ -92,25 +98,47 @@ export class GatewayHealthWatcher {
       if (!limitsRes.ok) {
         return { ok: false, entries: [], error: `HTTP ${limitsRes.status}` };
       }
-      const limitsData = (await limitsRes.json()) as {
-        entries?: Array<{
-          providerId?: string;
-          profileId?: string;
-          profileName?: string;
-          status?: string;
-          windows?: Array<{ usedPercent?: number; remainingPercent?: number; label?: string }>;
-        }>;
+      type RawLimitItem = {
+        providerId?: string;
+        profileId?: string;
+        profileName?: string;
+        status?: string;
+        isActive?: boolean;
+        support?: string;
+        planName?: string | null;
+        rawSummary?: string | null;
+        windows?: Array<{ usedPercent?: number; remainingPercent?: number; label?: string }>;
+        buckets?: Array<{ percentUsed?: number | null; label?: string; resetText?: string }>;
       };
-      const entries: GatewayLimitEntry[] = (limitsData.entries ?? []).map((entry) => {
+      const limitsData = (await limitsRes.json()) as {
+        data?: RawLimitItem[];
+        entries?: RawLimitItem[];
+      };
+      const rawItems = Array.isArray(limitsData.data)
+        ? limitsData.data
+        : Array.isArray(limitsData.entries)
+          ? limitsData.entries
+          : [];
+      const entries: GatewayLimitEntry[] = rawItems.map((entry) => {
         const providerId = String(entry.providerId || "");
         const profileId = String(entry.profileId || "default");
         const profileName = String(entry.profileName || profileId);
         const status = String(entry.status || "");
-        const windows = Array.isArray(entry.windows) ? entry.windows : [];
+        const windows: GatewayLimitWindow[] = Array.isArray(entry.buckets)
+          ? entry.buckets.map((b) => ({
+              label: b.label,
+              percentUsed: b.percentUsed ?? null,
+              usedPercent: typeof b.percentUsed === "number" ? b.percentUsed : undefined,
+              resetText: b.resetText,
+            }))
+          : Array.isArray(entry.windows)
+            ? entry.windows
+            : [];
         const maxUsedPercent = Math.max(
           0,
           ...windows.map((w) => {
             if (typeof w.usedPercent === "number") return w.usedPercent;
+            if (typeof w.percentUsed === "number") return w.percentUsed;
             if (typeof w.remainingPercent === "number") return 100 - w.remainingPercent;
             return 0;
           }),
@@ -120,6 +148,10 @@ export class GatewayHealthWatcher {
           profileId,
           profileName,
           status,
+          ...(typeof entry.isActive === "boolean" ? { isActive: entry.isActive } : {}),
+          ...(typeof entry.support === "string" ? { support: entry.support } : {}),
+          ...(entry.planName !== undefined ? { planName: entry.planName } : {}),
+          ...(entry.rawSummary !== undefined ? { rawSummary: entry.rawSummary } : {}),
           maxUsedPercent,
           windows,
         };
