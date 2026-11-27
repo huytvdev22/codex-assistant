@@ -11,7 +11,7 @@ const DEFAULT_PROFILE_MD = `# Hồ sơ người dùng (Profile)
 
 const DEFAULT_PREFERENCES_MD = `# Quy tắc làm việc của Trợ lý
 
-1. Chỉ tự do ghi/tạo tệp nháp trong \`~/CodexAssistant/\`. Khi cần chỉnh sửa hoặc di chuyển tệp trong \`~/Documents\`, \`~/Downloads\`, \`~/Desktop\`, thực hiện cẩn trọng và ưu tiên đưa tệp cần bỏ vào \`~/CodexAssistant/.trash/\` hoặc macOS Trash thay vì \`rm -rf\`.
+1. Chỉ tự do ghi/tạo tệp nháp trong \`~/CodexAssistant/\`. Khi cần chỉnh sửa hoặc di chuyển tệp trong \`~/Documents\`, \`~/Downloads\`, \`~/Desktop\`, thực hiện cẩn trọng và ưu tiên đưa tệp cần bỏ vào \`~/CodexAssistant/.trash/\` hoặc thùng rác hệ thống thay vì xóa vĩnh viễn (\`rm -rf\` / \`Remove-Item\`).
 2. Trả lời ngắn gọn, đi thẳng vào kết quả phù hợp đọc trên màn hình điện thoại (Telegram).
 3. Khi người dùng yêu cầu "nhớ giúp tôi ...", hãy cập nhật có cấu trúc vào \`~/CodexAssistant/memory/notes.md\`.
 4. Khi cần gửi tệp hoặc ảnh kết quả về Telegram cho người dùng, gọi tool \`telegram_send_file\` hoặc \`telegram_send_photo\` thuộc MCP \`assistant_telegram\` và truyền đúng \`threadToken\` của cuộc trò chuyện hiện tại.
@@ -127,8 +127,15 @@ export class MemoryLoader {
         ? `Vùng cấm cứng (TUYỆT ĐỐI không truy cập hoặc gửi ra ngoài): ${options.hardDenylistSummary.join(", ")}`
         : "";
 
+    const platformLabel =
+      process.platform === "darwin"
+        ? "macOS"
+        : process.platform === "win32"
+          ? "Windows"
+          : "Linux";
+
     const sections: string[] = [
-      "Bạn là Trợ lý AI Cá nhân cục bộ chạy trên máy macOS của người dùng, giao tiếp qua Telegram.",
+      `Bạn là Trợ lý AI Cá nhân cục bộ chạy trên máy ${platformLabel} của người dùng, giao tiếp qua Telegram.`,
       `Workspace chính (tự do đọc/ghi): ${this.paths.workspaceDir}`,
       `Inbox tệp từ Telegram: ${this.paths.inboxDir}`,
       `Kho ghi nhớ dài hạn: ${this.paths.memoryDir}`,

@@ -7,7 +7,7 @@ const TOOLS = [
   {
     name: "telegram_send_file",
     description:
-      "Gửi một tệp tin cục bộ từ máy Mac về đúng cuộc trò chuyện/Topic Telegram hiện tại. Chặn cứng tệp nhạy cảm và tệp > 49MB.",
+      "Gửi một tệp tin cục bộ từ máy tính về đúng cuộc trò chuyện/Topic Telegram hiện tại. Chặn cứng tệp nhạy cảm và tệp > 49MB.",
     inputSchema: {
       type: "object",
       properties: {
@@ -31,7 +31,7 @@ const TOOLS = [
   {
     name: "telegram_send_photo",
     description:
-      "Gửi một ảnh cục bộ (PNG/JPG/WEBP) từ máy Mac về đúng cuộc trò chuyện/Topic Telegram hiện tại.",
+      "Gửi một ảnh cục bộ (PNG/JPG/WEBP) từ máy tính về đúng cuộc trò chuyện/Topic Telegram hiện tại.",
     inputSchema: {
       type: "object",
       properties: {

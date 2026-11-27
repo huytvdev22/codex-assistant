@@ -72,7 +72,7 @@ export function getDefaultPresetMcpServers(): McpServerEntry[] {
     {
       id: "agent-desktop",
       name: "Agent Desktop",
-      description: "Điều khiển giao diện ứng dụng desktop macOS qua Accessibility tree.",
+      description: "Điều khiển giao diện ứng dụng desktop trên máy qua Accessibility tree.",
       enabled: false,
       preset: true,
       command: "/Users/huytv/.local/bin/agent-desktop",
