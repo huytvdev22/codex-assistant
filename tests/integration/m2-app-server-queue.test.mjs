@@ -244,3 +244,170 @@ test("M2: CodexAppServerClient + TurnQueueManager xử lý turn, resume, approva
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("M2: TurnQueueManager truyền config.model_reasoning_effort và unsubscribe+resume khi đổi thinking/model trên thread đang nạp", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-assistant-m2-effort-"));
+  const mockScriptPath = path.join(root, "mock-effort-app-server.cjs");
+  fs.writeFileSync(
+    mockScriptPath,
+    `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let turnCounter = 0;
+const persisted = new Map();
+const loaded = new Map();
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === "initialize") {
+    send({ id: msg.id, result: { userAgent: "mock/0.171.0", codexHome: process.env.CODEX_HOME } });
+    return;
+  }
+  if (msg.method === "thread/start") {
+    const id = "thr_effort_1";
+    const state = {
+      model: msg.params.model || "chatgpt/gpt-6.2",
+      reasoningEffort: msg.params?.config?.model_reasoning_effort || "medium",
+    };
+    persisted.set(id, state);
+    loaded.set(id, { ...state });
+    send({ id: msg.id, result: { thread: { id }, model: state.model, reasoningEffort: state.reasoningEffort } });
+    return;
+  }
+  if (msg.method === "thread/unsubscribe") {
+    const existed = loaded.delete(msg.params.threadId);
+    send({ id: msg.id, result: { status: existed ? "unsubscribed" : "notSubscribed" } });
+    return;
+  }
+  if (msg.method === "thread/resume") {
+    const id = msg.params.threadId;
+    if (!loaded.has(id)) {
+      const prev = persisted.get(id) || {};
+      const next = {
+        model: msg.params.model || prev.model || "chatgpt/gpt-6.2",
+        reasoningEffort: msg.params?.config?.model_reasoning_effort || prev.reasoningEffort || "medium",
+      };
+      persisted.set(id, next);
+      loaded.set(id, { ...next });
+    }
+    const active = loaded.get(id);
+    send({ id: msg.id, result: { thread: { id }, model: active.model, reasoningEffort: active.reasoningEffort } });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    turnCounter += 1;
+    const turnId = "turn_" + turnCounter;
+    const threadId = msg.params.threadId;
+    const active = loaded.get(threadId);
+    send({ id: msg.id, result: { turn: { id: turnId } } });
+    setTimeout(() => {
+      send({
+        method: "item/agentMessage/delta",
+        params: {
+          threadId,
+          turnId,
+          itemId: "msg_" + turnCounter,
+          delta: JSON.stringify({
+            loadedModel: active?.model,
+            loadedEffort: active?.reasoningEffort,
+            turnEffort: msg.params.effort || null,
+          }),
+        },
+      });
+      send({
+        method: "turn/completed",
+        params: { threadId, turn: { id: turnId, status: "completed", error: null } },
+      });
+    }, 10);
+  }
+});
+`,
+    "utf8",
+  );
+
+  const homeDir = path.join(root, "home");
+  fs.mkdirSync(path.join(homeDir, ".codex-m365-copilot"), { recursive: true });
+  fs.writeFileSync(
+    path.join(homeDir, ".codex-m365-copilot", "catalog.json"),
+    JSON.stringify({
+      models: [
+        { slug: "chatgpt/gpt-6.2", display_name: "GPT-6.2" },
+        { slug: "chatgpt/gpt-5.6-sol", display_name: "GPT-5.6 Sol" },
+      ],
+    }),
+    "utf8",
+  );
+
+  const paths = resolveAssistantPaths({
+    homeDir,
+    dataDir: path.join(homeDir, ".codex-assistant"),
+    workspaceDir: path.join(homeDir, "CodexAssistant"),
+  });
+
+  const db = new AssistantDatabase(paths.databasePath);
+  const settingsStore = new SettingsStore(paths);
+  const threadStore = new ThreadStore(db.db);
+  const auditStore = new AuditStore(db.db);
+  const memoryLoader = new MemoryLoader(paths);
+  const pathPolicy = new PathPolicy(paths, () => settingsStore.getInternal().security.allowedRoots);
+  const homeSync = new CodexHomeSynchronizer(
+    paths,
+    "/tmp/mcp.js",
+    () => "http://127.0.0.1:17920/internal/mcp",
+    () => "sec",
+  );
+  const client = new CodexAppServerClient({
+    codexHomeDir: paths.codexHomeDir,
+    command: process.execPath,
+    args: [mockScriptPath],
+  });
+  const queue = new TurnQueueManager(
+    client,
+    paths,
+    settingsStore,
+    homeSync,
+    threadStore,
+    memoryLoader,
+    pathPolicy,
+    auditStore,
+  );
+
+  try {
+    // Turn 1: mặc định medium.
+    const r1 = await queue.enqueueTurn({ chatId: "200", topicId: 1, promptText: "turn 1" });
+    assert.deepEqual(JSON.parse(r1.finalText), {
+      loadedModel: "chatgpt/gpt-6.2",
+      loadedEffort: "medium",
+      turnEffort: "medium",
+    });
+
+    // Turn 2: đổi sang high trên cùng thread đang nạp -> phải unsubscribe + resume để nạp config mới.
+    threadStore.setReasoningEffort("200:topic:1", "high");
+    const r2 = await queue.enqueueTurn({ chatId: "200", topicId: 1, promptText: "turn 2" });
+    assert.deepEqual(JSON.parse(r2.finalText), {
+      loadedModel: "chatgpt/gpt-6.2",
+      loadedEffort: "high",
+      turnEffort: "high",
+    });
+
+    // Turn 3: đổi sang low và đổi model cùng provider -> phải unsubscribe + resume để nạp cả 2.
+    threadStore.setReasoningEffort("200:topic:1", "low");
+    threadStore.setModelOverride("200:topic:1", "chatgpt/gpt-5.6-sol");
+    const r3 = await queue.enqueueTurn({ chatId: "200", topicId: 1, promptText: "turn 3" });
+    assert.deepEqual(JSON.parse(r3.finalText), {
+      loadedModel: "chatgpt/gpt-5.6-sol",
+      loadedEffort: "low",
+      turnEffort: "low",
+    });
+  } finally {
+    await client.stop();
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

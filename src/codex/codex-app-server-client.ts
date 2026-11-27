@@ -268,39 +268,67 @@ export class CodexAppServerClient extends EventEmitter {
 
   async startThread(params: {
     model?: string;
+    reasoningEffort?: "low" | "medium" | "high";
     cwd: string;
     approvalPolicy: v2.AskForApproval;
     sandbox: "read-only" | "workspace-write" | "danger-full-access";
     developerInstructions?: string;
-  }): Promise<{ threadId: string; model: string }> {
-    const res = await this.request<{ thread: { id: string }; model: string }>("thread/start", {
+  }): Promise<{ threadId: string; model: string; reasoningEffort?: string | null }> {
+    const res = await this.request<{
+      thread: { id: string };
+      model: string;
+      reasoningEffort?: string | null;
+    }>("thread/start", {
       model: params.model ?? null,
       cwd: params.cwd,
       approvalPolicy: params.approvalPolicy,
       sandbox: params.sandbox,
+      config: params.reasoningEffort
+        ? { model_reasoning_effort: params.reasoningEffort }
+        : null,
       developerInstructions: params.developerInstructions ?? null,
     });
-    return { threadId: res.thread.id, model: res.model };
+    return {
+      threadId: res.thread.id,
+      model: res.model,
+      ...(res.reasoningEffort !== undefined ? { reasoningEffort: res.reasoningEffort } : {}),
+    };
   }
 
   async resumeThread(params: {
     threadId: string;
     model?: string;
+    reasoningEffort?: "low" | "medium" | "high";
     cwd: string;
     approvalPolicy: v2.AskForApproval;
     sandbox: "read-only" | "workspace-write" | "danger-full-access";
     developerInstructions?: string;
-  }): Promise<{ threadId: string; model: string }> {
-    const res = await this.request<{ thread: { id: string }; model: string }>("thread/resume", {
+  }): Promise<{ threadId: string; model: string; reasoningEffort?: string | null }> {
+    const res = await this.request<{
+      thread: { id: string };
+      model: string;
+      reasoningEffort?: string | null;
+    }>("thread/resume", {
       threadId: params.threadId,
       model: params.model ?? null,
       cwd: params.cwd,
       approvalPolicy: params.approvalPolicy,
       sandbox: params.sandbox,
+      config: params.reasoningEffort
+        ? { model_reasoning_effort: params.reasoningEffort }
+        : null,
       developerInstructions: params.developerInstructions ?? null,
       excludeTurns: true,
     });
-    return { threadId: res.thread.id, model: res.model };
+    return {
+      threadId: res.thread.id,
+      model: res.model,
+      ...(res.reasoningEffort !== undefined ? { reasoningEffort: res.reasoningEffort } : {}),
+    };
+  }
+
+  async unsubscribeThread(threadId: string): Promise<void> {
+    await this.request("thread/unsubscribe", { threadId }, 10000);
   }
 
   async startTurn(params: {

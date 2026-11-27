@@ -704,6 +704,27 @@ export const App: React.FC = () => {
                     ))}
                   </select>
                 </div>
+                <div className={styles.field}>
+                  <label htmlFor="gw-reasoning">Mức thinking mặc định</label>
+                  <select
+                    id="gw-reasoning"
+                    className={styles.select}
+                    value={settings.gateway.reasoningEffort}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        gateway: {
+                          ...settings.gateway,
+                          reasoningEffort: e.target.value as "low" | "medium" | "high",
+                        },
+                      })
+                    }
+                  >
+                    <option value="low">Thấp (low)</option>
+                    <option value="medium">Trung bình (medium)</option>
+                    <option value="high">Cao (high)</option>
+                  </select>
+                </div>
               </div>
 
               <div className={styles.checkRow}>

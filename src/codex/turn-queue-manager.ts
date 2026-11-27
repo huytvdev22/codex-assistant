@@ -264,17 +264,37 @@ export class TurnQueueManager {
       hardDenylistSummary: this.pathPolicy.getHardDenylistSummary(),
     });
 
+    const effectiveEffort = thread.reasoningEffort ?? settings.gateway.reasoningEffort;
+
     let codexThreadId = thread.codexThreadId;
     if (codexThreadId) {
       try {
-        const resumed = await this.client.resumeThread({
+        let resumed = await this.client.resumeThread({
           threadId: codexThreadId,
           model,
+          reasoningEffort: effectiveEffort,
           cwd: this.paths.workspaceDir,
           approvalPolicy: TIERED_APPROVAL_POLICY,
           sandbox: "workspace-write",
           developerInstructions,
         });
+        // codex app-server giữ nguyên config cũ nếu thread đã nạp trong bộ nhớ;
+        // cần unsubscribe để ép nạp lại model_reasoning_effort / model mới.
+        const effortMismatch =
+          resumed.reasoningEffort !== undefined && resumed.reasoningEffort !== effectiveEffort;
+        const modelMismatch = Boolean(resumed.model) && resumed.model !== model;
+        if (effortMismatch || modelMismatch) {
+          await this.client.unsubscribeThread(codexThreadId);
+          resumed = await this.client.resumeThread({
+            threadId: codexThreadId,
+            model,
+            reasoningEffort: effectiveEffort,
+            cwd: this.paths.workspaceDir,
+            approvalPolicy: TIERED_APPROVAL_POLICY,
+            sandbox: "workspace-write",
+            developerInstructions,
+          });
+        }
         codexThreadId = resumed.threadId;
       } catch {
         codexThreadId = null;
@@ -284,6 +304,7 @@ export class TurnQueueManager {
     if (!codexThreadId) {
       const started = await this.client.startThread({
         model,
+        reasoningEffort: effectiveEffort,
         cwd: this.paths.workspaceDir,
         approvalPolicy: TIERED_APPROVAL_POLICY,
         sandbox: "workspace-write",
@@ -316,8 +337,6 @@ export class TurnQueueManager {
         path: skill.path,
       });
     }
-
-    const effectiveEffort = thread.reasoningEffort ?? settings.gateway.reasoningEffort;
 
     this.auditStore.log({
       kind: "turn.started",
