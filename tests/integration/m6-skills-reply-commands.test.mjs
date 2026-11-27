@@ -25,6 +25,7 @@ const MOCK_SKILLS_APP_SERVER_JS = `
 const readline = require("node:readline");
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let turnCounter = 0;
+const loadedThreads = new Set();
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -81,17 +82,25 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "mcpServerStatus/list") {
+    const reqThreadId = msg.params && msg.params.threadId;
+    if (reqThreadId && !loadedThreads.has(reqThreadId)) {
+      send({
+        id: msg.id,
+        error: { code: -32600, message: "thread not found: " + reqThreadId },
+      });
+      return;
+    }
     send({
       id: msg.id,
       result: {
         data: [
           {
             name: "assistant_telegram",
-            runtimeStatus: "connected",
+            runtimeStatus: reqThreadId ? "connected" : null,
             pluginId: null,
             httpOrigin: null,
-            serverInfo: null,
-            serverCapabilities: null,
+            serverInfo: { name: "assistant-telegram-mcp", version: "0.1.0" },
+            serverCapabilities: { tools: {} },
             toolListMeta: null,
             tools: { telegram_send_file: {}, telegram_send_photo: {} },
             toolsError: null,
@@ -106,6 +115,7 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "thread/start") {
+    loadedThreads.add("thr_m6_1");
     send({
       id: msg.id,
       result: { thread: { id: "thr_m6_1" }, model: msg.params.model || "gemini/gemini-2.5-flash" },
@@ -113,6 +123,7 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "thread/resume") {
+    loadedThreads.add(msg.params.threadId);
     send({
       id: msg.id,
       result: { thread: { id: msg.params.threadId }, model: msg.params.model || "gemini/gemini-2.5-flash" },
@@ -404,14 +415,33 @@ test("M6: /skills, chọn skill 1 lần, $skill, reply context (quote + tệp + 
     assert.equal(turn2Payload.text.includes("Tin nhắn gốc rất dài"), false);
     assert.ok(turn2Payload.text.includes("$khong-ton-tai"));
 
-    // 4. /mcp
+    // 4. /mcp: luồng đã có thread trong bộ nhớ -> connected; luồng chưa chạy / thread chưa nạp -> ready (không bị unknown)
     await botService.handleUpdate({
       update_id: 5,
       message: { ...topicMsgBase, message_id: 103, text: "/mcp" },
     });
     const mcpMsg = sentTelegramCalls.at(-1).body;
     assert.ok(mcpMsg.text.includes("assistant_telegram"));
+    assert.ok(mcpMsg.text.includes("connected"));
     assert.ok(mcpMsg.text.includes("2 tool"));
+
+    await botService.handleUpdate({
+      update_id: 51,
+      message: {
+        message_id: 1031,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 777, type: "supergroup", is_forum: true },
+        from: { id: 888 },
+        message_thread_id: 99,
+        is_topic_message: true,
+        text: "/mcp",
+      },
+    });
+    const mcpIdleMsg = sentTelegramCalls.at(-1).body;
+    assert.ok(mcpIdleMsg.text.includes("assistant_telegram"));
+    assert.ok(mcpIdleMsg.text.includes("ready"));
+    assert.equal(mcpIdleMsg.text.includes("unknown"), false);
+    assert.ok(mcpIdleMsg.text.includes("2 tool"));
 
     // 5. /remember -> ghi thẳng vào notes.md, /memory -> xem + chuyển tab profile.md
     await botService.handleUpdate({

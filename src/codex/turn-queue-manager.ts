@@ -105,6 +105,7 @@ export class TurnQueueManager {
       this.handleCodexServerRequest(req);
     });
     this.client.on("exit", () => {
+      this.codexThreadToKey.clear();
       for (const active of Array.from(this.activeByThreadKey.values())) {
         this.finishActiveTurn(active, {
           status: "failed",
@@ -175,12 +176,26 @@ export class TurnQueueManager {
     return Array.from(dedup.values());
   }
 
-  async listMcpServerStatus(): Promise<v2.McpServerStatus[]> {
+  async listMcpServerStatus(codexThreadId?: string | null): Promise<v2.McpServerStatus[]> {
+    // Chỉ truyền threadId nếu phiên đó đã được nạp trong codex app-server hiện tại;
+    // nếu không, app-server sẽ báo lỗi "thread not found".
+    if (codexThreadId && this.codexThreadToKey.has(codexThreadId)) {
+      try {
+        return await this.fetchMcpServerStatusPages(codexThreadId);
+      } catch {
+        // Fallback về truy vấn global nếu thread không còn trong bộ nhớ của app-server.
+      }
+    }
+    return this.fetchMcpServerStatusPages();
+  }
+
+  private async fetchMcpServerStatusPages(threadId?: string): Promise<v2.McpServerStatus[]> {
     const items: v2.McpServerStatus[] = [];
     let cursor: string | null | undefined = undefined;
     for (let page = 0; page < 10; page++) {
       const res = await this.client.listMcpServerStatus({
         detail: "toolsAndAuthOnly",
+        ...(threadId ? { threadId } : {}),
         ...(cursor ? { cursor } : {}),
       });
       items.push(...(res?.data ?? []));

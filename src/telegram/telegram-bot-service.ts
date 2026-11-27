@@ -1067,7 +1067,7 @@ export class TelegramBotService {
 
     if (commandName === "mcp") {
       await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
-      await this.handleMcpCommand(botToken, chatId, topicId, messageId);
+      await this.handleMcpCommand(botToken, chatId, topicId, thread.codexThreadId, messageId);
       return;
     }
 
@@ -1197,7 +1197,7 @@ export class TelegramBotService {
     }
 
     if (cmd === "/mcp") {
-      await this.handleMcpCommand(botToken, chatId, topicId);
+      await this.handleMcpCommand(botToken, chatId, topicId, thread.codexThreadId);
       return true;
     }
 
@@ -1470,15 +1470,33 @@ export class TelegramBotService {
     });
   }
 
+  private resolveMcpDisplayStatus(srv: v2.McpServerStatus): string {
+    if (srv.runtimeStatus) {
+      return String(srv.runtimeStatus);
+    }
+    if (srv.toolsError) {
+      return "failed";
+    }
+    if (srv.authStatus === "notLoggedIn") {
+      return "authenticationRequired";
+    }
+    const toolCount = Object.keys(srv.tools || {}).length;
+    if (toolCount > 0 || srv.serverInfo !== null) {
+      return "ready";
+    }
+    return "unknown";
+  }
+
   private async handleMcpCommand(
     botToken: string,
     chatId: string,
     topicId: number | null,
+    codexThreadId: string | null = null,
     editMessageId: number | null = null,
   ): Promise<void> {
     let servers: v2.McpServerStatus[];
     try {
-      servers = await this.turnQueue.listMcpServerStatus();
+      servers = await this.turnQueue.listMcpServerStatus(codexThreadId);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       await this.deliverMenuView({
@@ -1505,7 +1523,7 @@ export class TelegramBotService {
     const lines = ["🔌 <b>Trạng thái MCP Servers</b>"];
     for (const srv of servers) {
       const toolCount = Object.keys(srv.tools || {}).length;
-      const runtime = srv.runtimeStatus ? String(srv.runtimeStatus) : "unknown";
+      const runtime = this.resolveMcpDisplayStatus(srv);
       const errNote = srv.toolsError ? ` — ⚠️ ${escapeTelegramHtml(truncateText(srv.toolsError, 100))}` : "";
       lines.push(
         `• <b>${escapeTelegramHtml(srv.name)}</b>: <code>${escapeTelegramHtml(runtime)}</code> · ${toolCount} tool${errNote}`,
