@@ -18,8 +18,12 @@ import type { InboxDownloader } from "./inbox-downloader.js";
 import { escapeTelegramHtml, type TelegramApiClient } from "./telegram-api-client.js";
 
 const BACKOFF_MS = [2000, 5000, 15000, 30000];
+const DM_DRAFT_PROGRESS_THROTTLE_MS = 700;
 const DM_PROGRESS_EDIT_THROTTLE_MS = 1200;
 const GROUP_PROGRESS_EDIT_THROTTLE_MS = 1800;
+const DM_DRAFT_REFRESH_INTERVAL_MS = 15000;
+const DM_DRAFT_PREVIEW_MAX_CHARS = 12000;
+const RICH_MESSAGE_MAX_CHARS = 28000;
 const LONG_MESSAGE_THRESHOLD = 3500;
 const STREAM_PREVIEW_MAX_CHARS = 3500;
 const SKILL_SELECTION_TTL_MS = 10 * 60 * 1000;
@@ -199,6 +203,8 @@ export class TelegramBotService {
     string,
     { messageId: number; dirty: boolean }
   >();
+  private readonly activeDraftById = new Map<number, string>();
+  private nextDraftSeq = 1;
   private status: TelegramPollingStatus = {
     state: "stopped",
     lastPollAt: null,
@@ -479,6 +485,12 @@ export class TelegramBotService {
   }
 
   async handleUpdate(update: Record<string, unknown>): Promise<void> {
+    if (update.stopped_message_generation) {
+      await this.handleStoppedMessageGeneration(
+        update.stopped_message_generation as Record<string, unknown>,
+      );
+      return;
+    }
     if (update.callback_query) {
       await this.handleCallbackQuery(update.callback_query as Record<string, unknown>);
       return;
@@ -486,6 +498,22 @@ export class TelegramBotService {
     if (update.message) {
       await this.handleMessage(update.message as Record<string, unknown>);
     }
+  }
+
+  private async handleStoppedMessageGeneration(ev: Record<string, unknown>): Promise<void> {
+    const chat = ev.chat as { id?: number } | undefined;
+    const from = ev.from as { id?: number } | undefined;
+    const rawChatId = chat?.id ?? ev.chat_id;
+    const rawUserId = from?.id ?? ev.user_id ?? rawChatId;
+    if (!this.isAuthorized(rawChatId, rawUserId)) {
+      return;
+    }
+    const draftId = Number(ev.draft_id || 0);
+    const topicId = Number.isInteger(ev.message_thread_id) ? Number(ev.message_thread_id) : null;
+    const threadKey =
+      (draftId > 0 ? this.activeDraftById.get(draftId) : undefined) ||
+      buildThreadKey(String(rawChatId ?? "").trim(), topicId);
+    await this.turnQueue.interruptByThreadKey(threadKey);
   }
 
   private async handleCallbackQuery(cb: Record<string, unknown>): Promise<void> {
@@ -666,7 +694,7 @@ export class TelegramBotService {
   private async handleMessage(message: Record<string, unknown>): Promise<void> {
     const settings = this.settingsStore.getInternal();
     const botToken = settings.telegram.botToken;
-    const chat = message.chat as { id?: number; title?: string } | undefined;
+    const chat = message.chat as { id?: number; title?: string; type?: string } | undefined;
     const from = message.from as { id?: number } | undefined;
 
     if (!this.isAuthorized(chat?.id, from?.id)) {
@@ -776,11 +804,20 @@ export class TelegramBotService {
     collectAttachmentNotes(replyContext.attachments, "[Tệp đính kèm từ tin nhắn được trả lời]");
     collectAttachmentNotes(attachments, "[Tệp đính kèm từ Telegram Inbox]");
 
+    const isPrivateDm =
+      chat?.type === "private" ||
+      (topicId === null &&
+        !chatId.startsWith("-") &&
+        chat?.type !== "group" &&
+        chat?.type !== "supergroup" &&
+        chat?.type !== "channel");
+
     void this.runAssistantTurn({
       botToken,
       chatId,
       topicId,
       topicTitle,
+      isPrivateDm,
       promptText: promptParts.join("\n"),
       localImages,
       skills: selectedSkills,
@@ -1646,12 +1683,13 @@ export class TelegramBotService {
     chatId: string,
     threadKey: string,
     placeholderId: number | null,
+    forceReplace = false,
   ): Promise<number | null> {
     const state = this.activePlaceholderByThread.get(threadKey);
     if (state && state.messageId === placeholderId) {
       this.activePlaceholderByThread.delete(threadKey);
     }
-    if (!placeholderId || !state?.dirty) {
+    if (!placeholderId || (!forceReplace && !state?.dirty)) {
       return placeholderId;
     }
 
@@ -1677,67 +1715,130 @@ export class TelegramBotService {
     chatId: string;
     topicId: number | null;
     topicTitle: string;
+    isPrivateDm: boolean;
     promptText: string;
     localImages: string[];
     skills?: TurnSkillInput[];
     replyToMessageId: number | null;
   }): Promise<void> {
     const thread = this.threadStore.getOrCreate(params.chatId, params.topicId, params.topicTitle);
-    const placeholder = await this.apiClient.sendMessage({
-      botToken: params.botToken,
-      chatId: params.chatId,
-      topicId: params.topicId,
-      replyToMessageId: params.replyToMessageId,
-      textHtml: "⏳ <b>Đang xếp hàng & khởi chạy trợ lý...</b>",
-      replyMarkup: {
-        inline_keyboard: [[{ text: "⏹ Dừng", callback_data: `stop:${thread.threadKey}` }]],
-      },
-    });
+    let placeholderId: number | null = null;
+    let useDraft = false;
+    let draftId = 0;
 
-    const placeholderId = placeholder.ok ? (placeholder.result?.message_id ?? null) : null;
-    if (placeholderId) {
-      this.activePlaceholderByThread.set(thread.threadKey, {
-        messageId: placeholderId,
-        dirty: false,
+    if (params.isPrivateDm) {
+      draftId = this.nextDraftSeq;
+      this.nextDraftSeq = this.nextDraftSeq >= 2_000_000_000 ? 1 : this.nextDraftSeq + 1;
+      const draftStart = await this.apiClient.sendRichMessageDraft({
+        botToken: params.botToken,
+        chatId: params.chatId,
+        topicId: params.topicId,
+        draftId,
+        richMessage: { markdown: "⏳ *Đang xếp hàng & khởi chạy trợ lý...*" },
+        canStop: true,
+        keepOnStop: false,
       });
+      if (draftStart.ok) {
+        useDraft = true;
+        this.activeDraftById.set(draftId, thread.threadKey);
+      }
     }
-    const throttleMs =
-      params.topicId === null ? DM_PROGRESS_EDIT_THROTTLE_MS : GROUP_PROGRESS_EDIT_THROTTLE_MS;
-    let lastEditAt = 0;
-    let lastRendered = "";
+
+    if (!useDraft) {
+      const placeholder = await this.apiClient.sendMessage({
+        botToken: params.botToken,
+        chatId: params.chatId,
+        topicId: params.topicId,
+        replyToMessageId: params.replyToMessageId,
+        textHtml: "⏳ <b>Đang xếp hàng & khởi chạy trợ lý...</b>",
+        replyMarkup: {
+          inline_keyboard: [[{ text: "⏹ Dừng", callback_data: `stop:${thread.threadKey}` }]],
+        },
+      });
+      placeholderId = placeholder.ok ? (placeholder.result?.message_id ?? null) : null;
+      if (placeholderId) {
+        this.activePlaceholderByThread.set(thread.threadKey, {
+          messageId: placeholderId,
+          dirty: false,
+        });
+      }
+    }
+
+    const throttleMs = useDraft
+      ? DM_DRAFT_PROGRESS_THROTTLE_MS
+      : params.topicId === null
+        ? DM_PROGRESS_EDIT_THROTTLE_MS
+        : GROUP_PROGRESS_EDIT_THROTTLE_MS;
+    let lastEditAt = useDraft ? Date.now() : 0;
+    let lastRendered = useDraft ? "⏳ *Đang xếp hàng & khởi chạy trợ lý...*" : "";
     let finished = false;
     let editChain = Promise.resolve();
     let pendingFlushTimer: NodeJS.Timeout | null = null;
-    let pendingRenderHtml: string | null = null;
+    let pendingRenderPayload: string | null = null;
 
     const clearPendingFlush = (): void => {
       if (pendingFlushTimer) {
         clearTimeout(pendingFlushTimer);
         pendingFlushTimer = null;
       }
-      pendingRenderHtml = null;
+      pendingRenderPayload = null;
     };
 
-    const enqueuePlaceholderEdit = (nextHtml: string): void => {
-      if (finished || !placeholderId) return;
-      if (this.activePlaceholderByThread.get(thread.threadKey)?.dirty) return;
-      if (nextHtml === lastRendered) return;
+    const enqueueProgressUpdate = (nextPayload: string): void => {
+      if (finished) return;
+      if (!useDraft && (!placeholderId || this.activePlaceholderByThread.get(thread.threadKey)?.dirty)) {
+        return;
+      }
+      if (nextPayload === lastRendered) return;
       lastEditAt = Date.now();
-      lastRendered = nextHtml;
+      lastRendered = nextPayload;
       editChain = editChain
         .then(async () => {
-          if (finished || this.activePlaceholderByThread.get(thread.threadKey)?.dirty) return;
+          if (finished) return;
+          if (useDraft) {
+            await this.apiClient.sendRichMessageDraft({
+              botToken: params.botToken,
+              chatId: params.chatId,
+              topicId: params.topicId,
+              draftId,
+              richMessage: { markdown: nextPayload },
+              canStop: true,
+              keepOnStop: false,
+            });
+            return;
+          }
+          if (!placeholderId || this.activePlaceholderByThread.get(thread.threadKey)?.dirty) return;
           await this.apiClient.editMessageText({
             botToken: params.botToken,
             chatId: params.chatId,
             messageId: placeholderId,
-            textHtml: nextHtml,
+            textHtml: nextPayload,
             replyMarkup: {
               inline_keyboard: [[{ text: "⏹ Dừng", callback_data: `stop:${thread.threadKey}` }]],
             },
           });
         })
         .catch(() => {});
+    };
+
+    const formatDraftMarkdown = (evt: {
+      statusLine?: string;
+      text?: string;
+      isExecutingTool?: boolean;
+    }): string => {
+      const status = evt.statusLine || "Đang xử lý...";
+      if (evt.isExecutingTool) {
+        return `⚙️ *${status.replace(/[*_`]/g, "")}*`.slice(0, DM_DRAFT_PREVIEW_MAX_CHARS);
+      }
+      const rawText = String(evt.text || "").trim();
+      if (rawText) {
+        const visible =
+          rawText.length > DM_DRAFT_PREVIEW_MAX_CHARS
+            ? `...\n\n${rawText.slice(-(DM_DRAFT_PREVIEW_MAX_CHARS - 8))}`
+            : rawText;
+        return `${visible} ▌`.slice(0, DM_DRAFT_PREVIEW_MAX_CHARS + 4);
+      }
+      return `🤖 *${status.replace(/[*_`]/g, "")}*`.slice(0, DM_DRAFT_PREVIEW_MAX_CHARS);
     };
 
     const formatStreamingHtml = (evt: {
@@ -1760,6 +1861,30 @@ export class TelegramBotService {
       return `🤖 <i>${escapeTelegramHtml(status)}</i>`.slice(0, 4000);
     };
 
+    const draftKeepAliveTimer = useDraft
+      ? setInterval(() => {
+          if (finished || !lastRendered || Date.now() - lastEditAt < DM_DRAFT_REFRESH_INTERVAL_MS - 500) {
+            return;
+          }
+          lastEditAt = Date.now();
+          const snapshot = lastRendered;
+          editChain = editChain
+            .then(async () => {
+              if (finished) return;
+              await this.apiClient.sendRichMessageDraft({
+                botToken: params.botToken,
+                chatId: params.chatId,
+                topicId: params.topicId,
+                draftId,
+                richMessage: { markdown: snapshot },
+                canStop: true,
+                keepOnStop: false,
+              });
+            })
+            .catch(() => {});
+        }, DM_DRAFT_REFRESH_INTERVAL_MS)
+      : null;
+
     const typingTimer = setInterval(() => {
       void this.apiClient.sendChatAction({
         botToken: params.botToken,
@@ -1769,7 +1894,7 @@ export class TelegramBotService {
       });
     }, 4500);
 
-    const deliverFinalText = async (
+    const deliverLegacyFinalText = async (
       targetId: number | null,
       options: {
         textHtml: string;
@@ -1800,6 +1925,42 @@ export class TelegramBotService {
       }
     };
 
+    const deliverLegacyBody = async (finalBody: string): Promise<void> => {
+      const targetId = await this.resolvePlaceholderForFinal(
+        params.botToken,
+        params.chatId,
+        thread.threadKey,
+        placeholderId,
+      );
+      const convertedMdV2 =
+        finalBody.length <= LONG_MESSAGE_THRESHOLD
+          ? convertMarkdownToTelegramV2(finalBody)
+          : null;
+
+      if (finalBody.length <= LONG_MESSAGE_THRESHOLD && convertedMdV2 && convertedMdV2.length <= 4096) {
+        await deliverLegacyFinalText(targetId, {
+          textHtml: convertedMdV2,
+          parseMode: "MarkdownV2",
+          fallbackPlainText: finalBody,
+        });
+      } else if (finalBody.length <= LONG_MESSAGE_THRESHOLD) {
+        await deliverLegacyFinalText(targetId, {
+          textHtml: escapeTelegramHtml(finalBody),
+        });
+      } else {
+        const excerpt = `${escapeTelegramHtml(finalBody.slice(0, 1500))}...\n\n📄 <i>Nội dung đầy đủ được đính kèm bên dưới.</i>`;
+        await deliverLegacyFinalText(targetId, { textHtml: excerpt });
+        await this.apiClient.sendDocumentBuffer({
+          botToken: params.botToken,
+          chatId: params.chatId,
+          topicId: params.topicId,
+          fileName: `assistant-reply-${Date.now()}.md`,
+          buffer: Buffer.from(finalBody, "utf8"),
+          mimeType: "text/markdown; charset=utf-8",
+        });
+      }
+    };
+
     try {
       const result = await this.turnQueue.enqueueTurn({
         chatId: params.chatId,
@@ -1809,22 +1970,24 @@ export class TelegramBotService {
         localImages: params.localImages,
         skills: params.skills,
         onProgress: (evt) => {
-          if (finished || !placeholderId) return;
-          if (this.activePlaceholderByThread.get(thread.threadKey)?.dirty) return;
-          const nextHtml = formatStreamingHtml(evt);
-          if (nextHtml === lastRendered && !pendingRenderHtml) return;
+          if (finished) return;
+          if (!useDraft && (!placeholderId || this.activePlaceholderByThread.get(thread.threadKey)?.dirty)) {
+            return;
+          }
+          const nextPayload = useDraft ? formatDraftMarkdown(evt) : formatStreamingHtml(evt);
+          if (nextPayload === lastRendered && !pendingRenderPayload) return;
 
           const now = Date.now();
           const elapsed = now - lastEditAt;
           if (evt.type === "delta" && elapsed < throttleMs) {
-            pendingRenderHtml = nextHtml;
+            pendingRenderPayload = nextPayload;
             if (!pendingFlushTimer) {
               pendingFlushTimer = setTimeout(() => {
                 pendingFlushTimer = null;
-                const htmlToSend = pendingRenderHtml;
-                pendingRenderHtml = null;
-                if (htmlToSend) {
-                  enqueuePlaceholderEdit(htmlToSend);
+                const payloadToSend = pendingRenderPayload;
+                pendingRenderPayload = null;
+                if (payloadToSend) {
+                  enqueueProgressUpdate(payloadToSend);
                 }
               }, Math.max(50, throttleMs - elapsed));
             }
@@ -1832,19 +1995,14 @@ export class TelegramBotService {
           }
 
           clearPendingFlush();
-          enqueuePlaceholderEdit(nextHtml);
+          enqueueProgressUpdate(nextPayload);
         },
       });
 
       finished = true;
+      if (draftKeepAliveTimer) clearInterval(draftKeepAliveTimer);
       clearPendingFlush();
       await editChain;
-      const targetPlaceholderId = await this.resolvePlaceholderForFinal(
-        params.botToken,
-        params.chatId,
-        thread.threadKey,
-        placeholderId,
-      );
 
       const finalBody =
         result.status === "completed"
@@ -1853,24 +2011,52 @@ export class TelegramBotService {
             ? `⏹ Đã dừng theo yêu cầu.${result.finalText ? `\n\n${result.finalText}` : ""}`
             : `❌ Lỗi: ${result.error || "Không xác định"}`;
 
-      const convertedMdV2 =
-        finalBody.length <= LONG_MESSAGE_THRESHOLD
-          ? convertMarkdownToTelegramV2(finalBody)
-          : null;
-
-      if (finalBody.length <= LONG_MESSAGE_THRESHOLD && convertedMdV2 && convertedMdV2.length <= 4096) {
-        await deliverFinalText(targetPlaceholderId, {
-          textHtml: convertedMdV2,
-          parseMode: "MarkdownV2",
-          fallbackPlainText: finalBody,
+      if (finalBody.length <= RICH_MESSAGE_MAX_CHARS) {
+        const richRes = await this.apiClient.sendRichMessage({
+          botToken: params.botToken,
+          chatId: params.chatId,
+          topicId: params.topicId,
+          replyToMessageId: params.replyToMessageId,
+          richMessage: { markdown: finalBody },
         });
-      } else if (finalBody.length <= LONG_MESSAGE_THRESHOLD) {
-        await deliverFinalText(targetPlaceholderId, {
-          textHtml: escapeTelegramHtml(finalBody),
-        });
+        if (richRes.ok) {
+          await this.resolvePlaceholderForFinal(
+            params.botToken,
+            params.chatId,
+            thread.threadKey,
+            placeholderId,
+            true,
+          );
+        } else {
+          await deliverLegacyBody(finalBody);
+        }
       } else {
-        const excerpt = `${escapeTelegramHtml(finalBody.slice(0, 1500))}...\n\n📄 <i>Nội dung đầy đủ được đính kèm bên dưới.</i>`;
-        await deliverFinalText(targetPlaceholderId, { textHtml: excerpt });
+        const richExcerpt = `${finalBody.slice(0, 1500)}...\n\n📄 *Nội dung đầy đủ được đính kèm bên dưới.*`;
+        const richRes = await this.apiClient.sendRichMessage({
+          botToken: params.botToken,
+          chatId: params.chatId,
+          topicId: params.topicId,
+          replyToMessageId: params.replyToMessageId,
+          richMessage: { markdown: richExcerpt },
+        });
+        if (richRes.ok) {
+          await this.resolvePlaceholderForFinal(
+            params.botToken,
+            params.chatId,
+            thread.threadKey,
+            placeholderId,
+            true,
+          );
+        } else {
+          const targetId = await this.resolvePlaceholderForFinal(
+            params.botToken,
+            params.chatId,
+            thread.threadKey,
+            placeholderId,
+          );
+          const excerptHtml = `${escapeTelegramHtml(finalBody.slice(0, 1500))}...\n\n📄 <i>Nội dung đầy đủ được đính kèm bên dưới.</i>`;
+          await deliverLegacyFinalText(targetId, { textHtml: excerptHtml });
+        }
         await this.apiClient.sendDocumentBuffer({
           botToken: params.botToken,
           chatId: params.chatId,
@@ -1882,6 +2068,7 @@ export class TelegramBotService {
       }
     } catch (error) {
       finished = true;
+      if (draftKeepAliveTimer) clearInterval(draftKeepAliveTimer);
       clearPendingFlush();
       await editChain;
       const targetPlaceholderId = await this.resolvePlaceholderForFinal(
@@ -1891,10 +2078,12 @@ export class TelegramBotService {
         placeholderId,
       );
       const msg = error instanceof Error ? error.message : String(error);
-      await deliverFinalText(targetPlaceholderId, {
+      await deliverLegacyFinalText(targetPlaceholderId, {
         textHtml: `❌ <b>Lỗi xử lý:</b> ${escapeTelegramHtml(msg)}`,
       });
     } finally {
+      if (draftKeepAliveTimer) clearInterval(draftKeepAliveTimer);
+      if (draftId > 0) this.activeDraftById.delete(draftId);
       clearPendingFlush();
       clearInterval(typingTimer);
     }

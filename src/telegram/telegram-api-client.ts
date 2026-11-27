@@ -1,5 +1,13 @@
 export type TelegramParseMode = "HTML" | "MarkdownV2";
 
+export interface TelegramRichMessageInput {
+  markdown?: string;
+  html?: string;
+  blocks?: unknown[];
+  is_rtl?: boolean;
+  skip_entity_detection?: boolean;
+}
+
 export interface TelegramApiResult<T = unknown> {
   ok: boolean;
   statusCode?: number;
@@ -179,7 +187,11 @@ export class TelegramApiClient {
     const timeoutSec = Math.max(0, Math.min(50, Number(params.timeoutSec ?? 25)));
     const body: Record<string, unknown> = {
       timeout: timeoutSec,
-      allowed_updates: params.allowedUpdates ?? ["message", "callback_query"],
+      allowed_updates: params.allowedUpdates ?? [
+        "message",
+        "callback_query",
+        "stopped_message_generation",
+      ],
     };
     if (Number.isInteger(params.offset) && (params.offset as number) > 0) {
       body.offset = params.offset;
@@ -317,6 +329,70 @@ export class TelegramApiClient {
       body.message_thread_id = Number(params.topicId);
     }
     return this.callApi(params.botToken, "sendChatAction", body, { timeoutMs: 6000 });
+  }
+
+  /**
+   * Gửi Rich Message theo Telegram Bot API 10.1+ (hỗ trợ native GFM table, heading, trần 32,768 ký tự).
+   */
+  async sendRichMessage(params: {
+    botToken: string;
+    chatId: string;
+    topicId?: number | null;
+    richMessage: TelegramRichMessageInput;
+    replyMarkup?: unknown;
+    replyToMessageId?: number | null;
+    disableWebPagePreview?: boolean;
+  }): Promise<TelegramApiResult<{ message_id: number }>> {
+    const body: Record<string, unknown> = {
+      chat_id: String(params.chatId),
+      rich_message: params.richMessage,
+      link_preview_options: { is_disabled: params.disableWebPagePreview ?? true },
+    };
+    if (params.topicId !== null && params.topicId !== undefined) {
+      body.message_thread_id = Number(params.topicId);
+    }
+    if (params.replyMarkup) {
+      body.reply_markup = params.replyMarkup;
+    }
+    if (params.replyToMessageId !== null && params.replyToMessageId !== undefined) {
+      body.reply_parameters = {
+        message_id: Number(params.replyToMessageId),
+        allow_sending_without_reply: true,
+      };
+    }
+    return this.callApi<{ message_id: number }>(params.botToken, "sendRichMessage", body);
+  }
+
+  /**
+   * Stream bản nháp Rich Markdown trong Private Chat (Bot API 10.1+, tự hết hạn sau 30s).
+   */
+  async sendRichMessageDraft(params: {
+    botToken: string;
+    chatId: string;
+    topicId?: number | null;
+    draftId: number;
+    richMessage: TelegramRichMessageInput;
+    canStop?: boolean;
+    keepOnStop?: boolean;
+  }): Promise<TelegramApiResult<boolean>> {
+    const numericChatId = Number(params.chatId);
+    const body: Record<string, unknown> = {
+      chat_id: Number.isSafeInteger(numericChatId) ? numericChatId : String(params.chatId),
+      draft_id: Math.max(1, Math.trunc(params.draftId)),
+      rich_message: params.richMessage,
+    };
+    if (params.topicId !== null && params.topicId !== undefined) {
+      body.message_thread_id = Number(params.topicId);
+    }
+    if (params.canStop !== undefined) {
+      body.can_stop = params.canStop;
+    }
+    if (params.keepOnStop !== undefined) {
+      body.keep_on_stop = params.keepOnStop;
+    }
+    return this.callApi<boolean>(params.botToken, "sendRichMessageDraft", body, {
+      timeoutMs: 10000,
+    });
   }
 
   async sendDocumentBuffer(params: {
