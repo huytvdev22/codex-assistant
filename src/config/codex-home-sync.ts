@@ -16,6 +16,26 @@ export interface CatalogModelInfo {
   }>;
 }
 
+export interface ManagedSkillInfo {
+  name: string;
+  description: string;
+  source: "workspace" | "extra" | "host";
+  sourceDir: string;
+  skillDir: string;
+  skillFilePath: string;
+  enabled: boolean;
+}
+
+export interface HostSkillCandidate {
+  name: string;
+  description: string;
+  skillDir: string;
+  skillFilePath: string;
+}
+
+const GATEWAY_MODELS_CACHE_TTL_MS = 15_000;
+const GATEWAY_MODELS_TIMEOUT_MS = 3_000;
+
 function tomlString(value: string): string {
   return JSON.stringify(String(value ?? ""));
 }
@@ -43,7 +63,118 @@ export function inferProviderFromSlug(slug: string): string {
   return "codex";
 }
 
+function readSkillDescription(skillMdPath: string): string {
+  try {
+    const raw = fs.readFileSync(skillMdPath, "utf8");
+    const frontmatterMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    if (frontmatterMatch) {
+      const descMatch = frontmatterMatch[1].match(/^description\s*:\s*(.+)$/m);
+      if (descMatch) {
+        return descMatch[1].trim().replace(/^["']|["']$/g, "").slice(0, 160);
+      }
+    }
+    const firstTextLine = raw
+      .replace(/^---[\s\S]*?---/, "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => Boolean(line) && !line.startsWith("#"));
+    return firstTextLine ? firstTextLine.slice(0, 160) : "";
+  } catch {
+    return "";
+  }
+}
+
+function scanSkillRootDir(
+  rootDir: string,
+): Array<{ name: string; description: string; skillDir: string; skillFilePath: string }> {
+  if (!rootDir || !fs.existsSync(rootDir)) return [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(rootDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const found: Array<{ name: string; description: string; skillDir: string; skillFilePath: string }> =
+    [];
+  for (const entry of entries) {
+    if (!entry.name || entry.name.startsWith(".")) continue;
+    const candidateDir = path.join(rootDir, entry.name);
+    let isDir = entry.isDirectory();
+    if (!isDir && entry.isSymbolicLink()) {
+      try {
+        isDir = fs.statSync(candidateDir).isDirectory();
+      } catch {
+        isDir = false;
+      }
+    }
+    if (!isDir) continue;
+    const skillFilePath = path.join(candidateDir, "SKILL.md");
+    if (!fs.existsSync(skillFilePath)) continue;
+    found.push({
+      name: entry.name,
+      description: readSkillDescription(skillFilePath),
+      skillDir: candidateDir,
+      skillFilePath,
+    });
+  }
+
+  return found.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function normalizeRawCatalogModels(
+  rawList: Array<{
+    id?: string;
+    slug?: string;
+    display_name?: string;
+    displayName?: string;
+    description?: string;
+    supported_reasoning_levels?: Array<{
+      effort?: string;
+      description?: string;
+    }>;
+  }>,
+  allowM365Copilot: boolean,
+): CatalogModelInfo[] {
+  const dedup = new Map<string, CatalogModelInfo>();
+  for (const m of rawList) {
+    const slug = String(m.slug || m.id || "").trim();
+    if (!slug || dedup.has(slug)) continue;
+    const provider = inferProviderFromSlug(slug);
+    const isM365 = provider === "m365-copilot";
+    if (!allowM365Copilot && isM365) continue;
+
+    const supportedReasoningLevels = Array.isArray(m.supported_reasoning_levels)
+      ? m.supported_reasoning_levels
+          .filter(
+            (lvl): lvl is { effort: ReasoningEffortLevel; description?: string } =>
+              lvl?.effort === "low" || lvl?.effort === "medium" || lvl?.effort === "high",
+          )
+          .map((lvl) => ({
+            effort: lvl.effort,
+            description: String(lvl.description || ""),
+          }))
+      : [];
+
+    dedup.set(slug, {
+      slug,
+      displayName: String(m.display_name || m.displayName || slug),
+      description: String(m.description || ""),
+      provider,
+      isM365,
+      supportedReasoningLevels,
+    });
+  }
+  return Array.from(dedup.values());
+}
+
 export class CodexHomeSynchronizer {
+  private cachedModels: {
+    baseUrl: string;
+    fetchedAt: number;
+    allModels: CatalogModelInfo[];
+  } | null = null;
+
   constructor(
     private readonly paths: AssistantPaths,
     private readonly assistantMcpScriptPath: string,
@@ -68,41 +199,82 @@ export class CodexHomeSynchronizer {
         }>;
       };
       const models = Array.isArray(raw?.models) ? raw.models : [];
-      return models
-        .map((m) => {
-          const slug = String(m.slug || "").trim();
-          const provider = inferProviderFromSlug(slug);
-          const supportedReasoningLevels = Array.isArray(m.supported_reasoning_levels)
-            ? m.supported_reasoning_levels
-                .filter(
-                  (lvl): lvl is { effort: ReasoningEffortLevel; description?: string } =>
-                    lvl?.effort === "low" || lvl?.effort === "medium" || lvl?.effort === "high",
-                )
-                .map((lvl) => ({
-                  effort: lvl.effort,
-                  description: String(lvl.description || ""),
-                }))
-            : [];
-          return {
-            slug,
-            displayName: String(m.display_name || slug),
-            description: String(m.description || ""),
-            provider,
-            isM365: provider === "m365-copilot",
-            supportedReasoningLevels,
-          };
-        })
-        .filter((m) => Boolean(m.slug) && (allowM365Copilot || !m.isM365));
+      return normalizeRawCatalogModels(models, allowM365Copilot);
     } catch {
       return [];
     }
   }
 
+  async fetchGatewayModels(
+    baseUrl: string,
+    allowM365Copilot: boolean,
+    forceRefresh = false,
+  ): Promise<CatalogModelInfo[]> {
+    const cleanBase = String(baseUrl || "").trim().replace(/\/+$/, "");
+    if (!cleanBase) {
+      return this.readGatewayCatalog(allowM365Copilot);
+    }
+
+    const now = Date.now();
+    if (
+      !forceRefresh &&
+      this.cachedModels &&
+      this.cachedModels.baseUrl === cleanBase &&
+      now - this.cachedModels.fetchedAt < GATEWAY_MODELS_CACHE_TTL_MS
+    ) {
+      return this.cachedModels.allModels.filter((m) => allowM365Copilot || !m.isM365);
+    }
+
+    try {
+      const res = await fetch(`${cleanBase}/clients/assistant/v1/models`, {
+        method: "GET",
+        signal: AbortSignal.timeout(GATEWAY_MODELS_TIMEOUT_MS),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as {
+          models?: Array<Record<string, unknown>>;
+          data?: Array<Record<string, unknown>>;
+        };
+        const rawList = Array.isArray(json.models)
+          ? json.models
+          : Array.isArray(json.data)
+            ? json.data
+            : [];
+        const allModels = normalizeRawCatalogModels(
+          rawList as Parameters<typeof normalizeRawCatalogModels>[0],
+          true,
+        );
+        if (allModels.length > 0) {
+          this.cachedModels = {
+            baseUrl: cleanBase,
+            fetchedAt: now,
+            allModels,
+          };
+          return allModels.filter((m) => allowM365Copilot || !m.isM365);
+        }
+      }
+    } catch {
+      // Fallback sang catalog trên đĩa nếu Gateway đang offline.
+    }
+
+    return this.readGatewayCatalog(allowM365Copilot);
+  }
+
   resolveEffectiveModel(settings: AssistantSettings): string {
-    const models = this.readGatewayCatalog(settings.gateway.allowM365Copilot);
+    const cleanBase = settings.gateway.baseUrl.trim().replace(/\/+$/, "");
+    const models =
+      this.cachedModels && this.cachedModels.baseUrl === cleanBase
+        ? this.cachedModels.allModels.filter(
+            (m) => settings.gateway.allowM365Copilot || !m.isM365,
+          )
+        : this.readGatewayCatalog(settings.gateway.allowM365Copilot);
+
     const configured = settings.gateway.defaultModel.trim();
     if (configured) {
-      if (settings.gateway.allowM365Copilot || inferProviderFromSlug(configured) !== "m365-copilot") {
+      if (
+        settings.gateway.allowM365Copilot ||
+        inferProviderFromSlug(configured) !== "m365-copilot"
+      ) {
         return configured;
       }
     }
@@ -110,6 +282,49 @@ export class CodexHomeSynchronizer {
       return models[0].slug;
     }
     return "chatgpt/gpt-5.4";
+  }
+
+  listHostCodexSkills(): HostSkillCandidate[] {
+    return scanSkillRootDir(this.paths.hostCodexSkillsDir);
+  }
+
+  listManagedSkills(settings: AssistantSettings): ManagedSkillInfo[] {
+    const disabledSet = new Set(settings.skills.disabledSkills ?? []);
+    const byName = new Map<string, ManagedSkillInfo>();
+
+    const registerFromDir = (
+      rootDir: string,
+      source: ManagedSkillInfo["source"],
+      allowedNames?: Set<string>,
+    ): void => {
+      for (const item of scanSkillRootDir(rootDir)) {
+        if (allowedNames && !allowedNames.has(item.name)) continue;
+        if (byName.has(item.name)) continue;
+        byName.set(item.name, {
+          name: item.name,
+          description: item.description,
+          source,
+          sourceDir: rootDir,
+          skillDir: item.skillDir,
+          skillFilePath: item.skillFilePath,
+          enabled: !disabledSet.has(item.name),
+        });
+      }
+    };
+
+    // Thứ tự ưu tiên: ~/CodexAssistant/skills > extraDirs > ~/.codex/skills (chọn lọc)
+    registerFromDir(this.paths.assistantSkillsDir, "workspace");
+    for (const extraDir of settings.skills.extraDirs ?? []) {
+      registerFromDir(extraDir, "extra");
+    }
+    if (settings.skills.inheritHostCodexSkills) {
+      const inheritedNames = new Set(settings.skills.inheritedHostSkillNames ?? []);
+      if (inheritedNames.size > 0) {
+        registerFromDir(this.paths.hostCodexSkillsDir, "host", inheritedNames);
+      }
+    }
+
+    return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
   }
 
   private syncAuthJson(): void {
@@ -127,65 +342,98 @@ export class CodexHomeSynchronizer {
     }
   }
 
-  private syncExecPolicyRules(): void {
+  private syncExecPolicyRules(managedSkills: ManagedSkillInfo[]): void {
     const rulesDir = path.join(this.paths.codexHomeDir, "rules");
     fs.mkdirSync(rulesDir, { recursive: true, mode: 0o700 });
     const rulesPath = path.join(rulesDir, "assistant.rules");
-    const geminiScript = path.join(
-      this.paths.hostCodexSkillsDir,
-      "gemini-image",
-      "scripts",
-      "gemini-image.mjs",
-    );
 
-    const rulesContent = [
-      "# Quy tắc cho phép các script loopback tin cậy của 1.codex-assistant",
-      `prefix_rule(pattern=["node", ${JSON.stringify(geminiScript)}], decision="allow", justification="Gọi Gemini Image bridge cục bộ trên 127.0.0.1")`,
-      "",
-    ].join("\n");
-    writePrivateFileAtomic(rulesPath, rulesContent);
+    const scriptPaths = new Set<string>([
+      path.join(this.paths.hostCodexSkillsDir, "gemini-image", "scripts", "gemini-image.mjs"),
+    ]);
+    const managedGemini = managedSkills.find((s) => s.name === "gemini-image" && s.enabled);
+    if (managedGemini) {
+      scriptPaths.add(path.join(managedGemini.skillDir, "scripts", "gemini-image.mjs"));
+    }
+
+    const lines = ["# Quy tắc cho phép các script loopback tin cậy của 1.codex-assistant"];
+    for (const scriptPath of scriptPaths) {
+      lines.push(
+        `prefix_rule(pattern=["node", ${JSON.stringify(scriptPath)}], decision="allow", justification="Gọi Gemini Image bridge cục bộ trên 127.0.0.1")`,
+      );
+    }
+    lines.push("");
+    writePrivateFileAtomic(rulesPath, lines.join("\n"));
   }
 
-  private syncSkills(settings: AssistantSettings): void {
+  private syncSkills(settings: AssistantSettings): ManagedSkillInfo[] {
+    fs.mkdirSync(this.paths.assistantSkillsDir, { recursive: true });
     const localSkillsDir = path.join(this.paths.codexHomeDir, "skills");
     fs.mkdirSync(localSkillsDir, { recursive: true, mode: 0o700 });
 
-    const linkedGemini = path.join(localSkillsDir, "gemini-image");
-    const hostGemini = path.join(this.paths.hostCodexSkillsDir, "gemini-image");
-    if (settings.skills.inheritHostCodexSkills && fs.existsSync(hostGemini)) {
-      try {
-        const stat = fs.lstatSync(linkedGemini);
-        if (!stat.isSymbolicLink()) {
-          fs.rmSync(linkedGemini, { recursive: true, force: true });
-          fs.symlinkSync(hostGemini, linkedGemini, "dir");
-        }
-      } catch {
-        fs.symlinkSync(hostGemini, linkedGemini, "dir");
-      }
-    } else if (fs.existsSync(linkedGemini)) {
-      try {
-        if (fs.lstatSync(linkedGemini).isSymbolicLink()) {
-          fs.unlinkSync(linkedGemini);
-        }
-      } catch {
-        // Bỏ qua nếu không xóa được.
+    const managed = this.listManagedSkills(settings);
+    const enabledByName = new Map<string, ManagedSkillInfo>();
+    for (const skill of managed) {
+      if (skill.enabled) {
+        enabledByName.set(skill.name, skill);
       }
     }
+
+    // 1. Tạo hoặc cập nhật symlink cho toàn bộ skill hợp lệ đang bật.
+    for (const [name, skill] of enabledByName) {
+      const linkPath = path.join(localSkillsDir, name);
+      try {
+        const stat = fs.lstatSync(linkPath);
+        if (stat.isSymbolicLink()) {
+          const currentTarget = fs.readlinkSync(linkPath);
+          if (path.resolve(localSkillsDir, currentTarget) === path.resolve(skill.skillDir)) {
+            continue;
+          }
+          fs.unlinkSync(linkPath);
+        } else {
+          fs.rmSync(linkPath, { recursive: true, force: true });
+        }
+      } catch {
+        // Chưa tồn tại — tạo mới bên dưới.
+      }
+      fs.symlinkSync(skill.skillDir, linkPath, "dir");
+    }
+
+    // 2. Dọn sạch mọi symlink cũ không còn trong danh sách enabled.
+    try {
+      const existing = fs.readdirSync(localSkillsDir, { withFileTypes: true });
+      for (const entry of existing) {
+        if (entry.name.startsWith(".")) continue;
+        if (enabledByName.has(entry.name)) continue;
+        const targetPath = path.join(localSkillsDir, entry.name);
+        try {
+          if (fs.lstatSync(targetPath).isSymbolicLink()) {
+            fs.unlinkSync(targetPath);
+          }
+        } catch {
+          // Bỏ qua nếu không xóa được.
+        }
+      }
+    } catch {
+      // Bỏ qua nếu không đọc được thư mục skills.
+    }
+
+    return managed;
   }
 
   sync(settings: AssistantSettings): { effectiveModel: string; configTomlPath: string } {
     fs.mkdirSync(this.paths.codexHomeDir, { recursive: true, mode: 0o700 });
 
     this.syncAuthJson();
-    this.syncExecPolicyRules();
-    this.syncSkills(settings);
+    const managedSkills = this.syncSkills(settings);
+    this.syncExecPolicyRules(managedSkills);
 
     const effectiveModel = this.resolveEffectiveModel(settings);
+    const cleanGatewayBase = settings.gateway.baseUrl.trim().replace(/\/+$/, "");
     const lines: string[] = [
       "# Tệp cấu hình được quản lý tự động bởi 1.codex-assistant.",
       `model = ${tomlString(effectiveModel)}`,
       `model_reasoning_effort = ${tomlString(settings.gateway.reasoningEffort)}`,
-      `openai_base_url = ${tomlString(`${settings.gateway.baseUrl}/v1`)}`,
+      `openai_base_url = ${tomlString(`${cleanGatewayBase}/clients/assistant/v1`)}`,
     ];
 
     if (fs.existsSync(this.paths.gatewayCatalogPath)) {

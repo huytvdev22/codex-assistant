@@ -101,7 +101,7 @@ async function runSetup(): Promise<void> {
     await api.sendMessage({
       botToken,
       chatId: paired.chatId,
-      textHtml: `✅ Đã ghép nối thành công với <b>${paired.label}</b>! Chạy <code>npm start</code> trên máy Mac để bắt đầu dùng trợ lý.`,
+      textHtml: `✅ Đã ghép nối thành công với <b>${paired.label}</b>! Chạy <code>npm start</code> trên máy tính để bắt đầu dùng trợ lý.`,
     });
 
     console.log(`✅ Đã lưu cấu hình cho ${paired.label} (chatId=${paired.chatId}, userId=${paired.userId}).`);

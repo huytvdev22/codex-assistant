@@ -236,12 +236,17 @@ export class AdminServer {
     if (method === "GET" && url.pathname === "/api/status") {
       const settings = this.deps.settingsStore.getInternal();
       const homeSync = this.deps.getHomeSync();
+      const models = await homeSync.fetchGatewayModels(
+        settings.gateway.baseUrl,
+        settings.gateway.allowM365Copilot,
+      );
       this.sendJson(res, 200, {
         ok: true,
         daemon: {
           pid: process.pid,
           uptimeSec: Math.round(process.uptime()),
           workspaceDir: this.deps.paths.workspaceDir,
+          assistantSkillsDir: this.deps.paths.assistantSkillsDir,
           codexHomeDir: this.deps.paths.codexHomeDir,
           adminUrl: this.getPublicUrl(),
         },
@@ -250,9 +255,22 @@ export class AdminServer {
         activeTurns: this.deps.getTurnQueue().getActiveTurnsSnapshot(),
         pendingApprovals: this.deps.approvalStore.listPending().length,
         gateway: this.deps.getGatewayWatcher().getSnapshot(),
-        models: homeSync.readGatewayCatalog(settings.gateway.allowM365Copilot),
+        models,
         effectiveModel: homeSync.resolveEffectiveModel(settings),
         hardDenylist: this.deps.pathPolicy.getHardDenylistSummary(),
+      });
+      return;
+    }
+
+    if (method === "GET" && url.pathname === "/api/skills") {
+      const settings = this.deps.settingsStore.getInternal();
+      const homeSync = this.deps.getHomeSync();
+      this.sendJson(res, 200, {
+        ok: true,
+        workspaceSkillsDir: this.deps.paths.assistantSkillsDir,
+        hostCodexSkillsDir: this.deps.paths.hostCodexSkillsDir,
+        skills: homeSync.listManagedSkills(settings),
+        hostSkills: homeSync.listHostCodexSkills(),
       });
       return;
     }

@@ -11,7 +11,7 @@ const DEFAULT_PROFILE_MD = `# Hồ sơ người dùng (Profile)
 
 const DEFAULT_PREFERENCES_MD = `# Quy tắc làm việc của Trợ lý
 
-1. Chỉ tự do ghi/tạo tệp nháp trong \`~/CodexAssistant/\`. Khi cần chỉnh sửa hoặc di chuyển tệp trong \`~/Documents\`, \`~/Downloads\`, \`~/Desktop\`, thực hiện cẩn trọng và ưu tiên đưa tệp cần bỏ vào \`~/CodexAssistant/.trash/\` hoặc macOS Trash thay vì \`rm -rf\`.
+1. Chỉ tự do ghi/tạo tệp nháp trong \`~/CodexAssistant/\`. Khi cần chỉnh sửa hoặc di chuyển tệp trong \`~/Documents\`, \`~/Downloads\`, \`~/Desktop\`, thực hiện cẩn trọng và ưu tiên đưa tệp cần bỏ vào \`~/CodexAssistant/.trash/\` hoặc thùng rác hệ thống thay vì xóa vĩnh viễn (\`rm -rf\` / \`Remove-Item\`).
 2. Trả lời ngắn gọn, đi thẳng vào kết quả phù hợp đọc trên màn hình điện thoại (Telegram).
 3. Khi người dùng yêu cầu "nhớ giúp tôi ...", hãy cập nhật có cấu trúc vào \`~/CodexAssistant/memory/notes.md\`.
 4. Khi cần gửi tệp hoặc ảnh kết quả về Telegram cho người dùng, gọi tool \`telegram_send_file\` hoặc \`telegram_send_photo\` thuộc MCP \`assistant_telegram\` và truyền đúng \`threadToken\` của cuộc trò chuyện hiện tại.
@@ -23,6 +23,15 @@ const DEFAULT_NOTES_MD = `# Ghi chú dài hạn
 `;
 
 const MAX_MEMORY_SECTION_CHARS = 3500;
+
+function hasMeaningfulMarkdownContent(text: string): boolean {
+  const cleaned = String(text || "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => Boolean(line) && !line.startsWith("#"));
+  return cleaned.length > 0;
+}
 
 export interface MemoryFiles {
   profile: string;
@@ -36,6 +45,7 @@ export class MemoryLoader {
   ensureWorkspaceScaffold(): void {
     const dirs = [
       this.paths.workspaceDir,
+      this.paths.assistantSkillsDir,
       this.paths.inboxDir,
       this.paths.memoryDir,
       this.paths.outputsDir,
@@ -112,30 +122,42 @@ export class MemoryLoader {
         ? options.allowedRoots.map((r) => `- ${r}`).join("\n")
         : "- (Không có thư mục phụ nào được cấp quyền)";
 
-    return [
-      "Bạn là Trợ lý AI Cá nhân cục bộ chạy trên máy macOS của người dùng, giao tiếp qua Telegram.",
+    const denylistLine =
+      options.hardDenylistSummary.length > 0
+        ? `Vùng cấm cứng (TUYỆT ĐỐI không truy cập hoặc gửi ra ngoài): ${options.hardDenylistSummary.join(", ")}`
+        : "";
+
+    const platformLabel =
+      process.platform === "darwin"
+        ? "macOS"
+        : process.platform === "win32"
+          ? "Windows"
+          : "Linux";
+
+    const sections: string[] = [
+      `Bạn là Trợ lý AI Cá nhân cục bộ chạy trên máy ${platformLabel} của người dùng, giao tiếp qua Telegram.`,
       `Workspace chính (tự do đọc/ghi): ${this.paths.workspaceDir}`,
       `Inbox tệp từ Telegram: ${this.paths.inboxDir}`,
       `Kho ghi nhớ dài hạn: ${this.paths.memoryDir}`,
       `Thùng rác mềm (Soft Delete): ${this.paths.trashDir}`,
       "",
       `Mã định tuyến Telegram của cuộc trò chuyện này (threadToken): ${options.threadToken}`,
-      "BẮT BUỘC truyền chính xác threadToken này khi gọi `telegram_send_file` hoặc `telegram_send_photo`.",
+      'Khi cần gửi tệp/ảnh về Telegram, nếu chưa có `telegram_send_file`/`telegram_send_photo` trong catalog, hãy gọi `tool_search` với query "assistant_telegram" trước rồi truyền chính xác threadToken này.',
       "",
       "Các thư mục được phép thao tác thêm (Allowed Roots):",
       rootsList,
-      "",
-      "Vùng cấm cứng (TUYỆT ĐỐI không truy cập hoặc gửi ra ngoài):",
-      options.hardDenylistSummary.map((d) => `- ${d}`).join("\n"),
+      ...(denylistLine ? ["", denylistLine] : []),
       "",
       "--- BỘ NHỚ CÁ NHÂN ---",
       mem.profile,
       "",
       mem.preferences,
-      "",
-      mem.notes,
-    ]
-      .filter((line) => line !== undefined)
-      .join("\n");
+    ];
+
+    if (hasMeaningfulMarkdownContent(mem.notes)) {
+      sections.push("", mem.notes);
+    }
+
+    return sections.filter((line) => line !== undefined).join("\n");
   }
 }

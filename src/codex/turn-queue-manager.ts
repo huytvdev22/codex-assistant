@@ -16,6 +16,7 @@ export interface TurnProgressEvent {
   type: "started" | "status" | "delta" | "completed" | "failed" | "interrupted";
   text?: string;
   statusLine?: string;
+  isExecutingTool?: boolean;
   error?: string;
   turnId?: string;
   codexThreadId?: string;
@@ -386,11 +387,13 @@ export class TurnQueueManager {
       const delta = typeof params.delta === "string" ? params.delta : "";
       if (delta) {
         active.textBuffer += delta;
+        active.statusLine = "Đang trả lời...";
         Promise.resolve(
           active.onProgress?.({
             type: "delta",
             text: active.textBuffer,
             statusLine: active.statusLine,
+            isExecutingTool: false,
             turnId,
             codexThreadId: threadId,
           }),
@@ -401,17 +404,26 @@ export class TurnQueueManager {
 
     if (notif.method === "item/started") {
       const item = params.item as { type?: string; command?: string; tool?: string; server?: string } | undefined;
-      if (item?.type === "commandExecution") {
+      let isExecutingTool = false;
+      if (item?.type === "agentMessage") {
+        // Bắt đầu agentMessage mới (ví dụ sau bước gọi tool): xóa buffer cũ tránh ghép dính commentary + final answer.
+        active.textBuffer = "";
+        active.statusLine = "Đang trả lời...";
+      } else if (item?.type === "commandExecution") {
+        isExecutingTool = true;
         active.statusLine = `Chạy lệnh: ${String(item.command || "").slice(0, 60)}`;
       } else if (item?.type === "fileChange") {
+        isExecutingTool = true;
         active.statusLine = "Đang chỉnh sửa tệp...";
       } else if (item?.type === "mcpToolCall") {
+        isExecutingTool = true;
         active.statusLine = `Gọi MCP: ${item.server || ""}/${item.tool || ""}`;
       }
       Promise.resolve(
         active.onProgress?.({
           type: "status",
           statusLine: active.statusLine,
+          isExecutingTool,
           text: active.textBuffer,
           turnId,
           codexThreadId: threadId,

@@ -367,12 +367,12 @@ test("M6: /skills, chọn skill 1 lần, $skill, reply context (quote + tệp + 
         },
       },
     });
-    const turn1Edit = await waitFor(() =>
+    const turn1Rich = await waitFor(() =>
       sentTelegramCalls
         .slice(beforeTurn1)
-        .find((c) => c.url.endsWith("/editMessageText") && c.body.reply_markup?.inline_keyboard?.length === 0),
+        .find((c) => c.url.endsWith("/sendRichMessage") && c.body.rich_message?.markdown),
     );
-    const turn1Payload = JSON.parse(turn1Edit.body.text.replace(/\\/g, ""));
+    const turn1Payload = JSON.parse(turn1Rich.body.rich_message.markdown);
     assert.deepEqual(turn1Payload.skillNames, ["gemini-image"]);
     assert.equal(turn1Payload.text, "vẽ con mèo");
 
@@ -392,12 +392,12 @@ test("M6: /skills, chọn skill 1 lần, $skill, reply context (quote + tệp + 
         },
       },
     });
-    const turn2Edit = await waitFor(() =>
+    const turn2Rich = await waitFor(() =>
       sentTelegramCalls
         .slice(beforeTurn2)
-        .find((c) => c.url.endsWith("/editMessageText") && c.body.reply_markup?.inline_keyboard?.length === 0),
+        .find((c) => c.url.endsWith("/sendRichMessage") && c.body.rich_message?.markdown),
     );
-    const turn2Payload = JSON.parse(turn2Edit.body.text.replace(/\\/g, ""));
+    const turn2Payload = JSON.parse(turn2Rich.body.rich_message.markdown);
     assert.deepEqual(turn2Payload.skillNames, ["openai-docs"]);
     assert.equal(turn2Payload.imageCount, 1);
     assert.ok(turn2Payload.text.includes("đoạn quote được bôi chọn"));
@@ -779,9 +779,15 @@ test("M6: Xóa thẻ duyệt sau khi phê duyệt (fallback 1 dòng) và gửi t
     const finalSend = await waitFor(() =>
       calls
         .slice(beforeTurn)
-        .find((c) => c.url.endsWith("/sendMessage") && c.body.text.includes("Đã chụp màn hình xong")),
+        .find(
+          (c) =>
+            (c.url.endsWith("/sendRichMessage") &&
+              c.body.rich_message?.markdown?.includes("Đã chụp màn hình xong")) ||
+            (c.url.endsWith("/sendMessage") && c.body.text?.includes("Đã chụp màn hình xong")),
+        ),
     );
     assert.ok(finalSend);
+    assert.ok(finalSend.url.endsWith("/sendRichMessage"));
     assert.ok(
       calls
         .slice(beforeTurn)
@@ -850,12 +856,18 @@ test("M6: Xóa thẻ duyệt sau khi phê duyệt (fallback 1 dòng) và gửi t
         text: "kiểm tra effort high",
       },
     });
-    const highTurnEdit = await waitFor(() =>
+    const highTurnSend = await waitFor(() =>
       calls
         .slice(beforeHighTurn)
-        .find((c) => c.url.endsWith("/editMessageText") && c.body.reply_markup?.inline_keyboard?.length === 0),
+        .find(
+          (c) =>
+            (c.url.endsWith("/sendRichMessage") &&
+              c.body.rich_message?.markdown?.includes('"effort"')) ||
+            (c.url.endsWith("/editMessageText") && c.body.reply_markup?.inline_keyboard?.length === 0),
+        ),
     );
-    assert.equal(JSON.parse(highTurnEdit.body.text.replace(/\\/g, "")).effort, "high");
+    assert.ok(highTurnSend.url.endsWith("/sendRichMessage"));
+    assert.equal(JSON.parse(highTurnSend.body.rich_message.markdown).effort, "high");
 
     await botService.handleUpdate({
       update_id: 26,
@@ -893,6 +905,38 @@ test("M6: Xóa thẻ duyệt sau khi phê duyệt (fallback 1 dòng) và gửi t
     });
     assert.equal(threadStore.getByKey("777:topic:42")?.codexThreadId, null);
     assert.ok(calls.at(-1).body.text.includes("provider khác"));
+
+    // F. Private DM dùng sendRichMessageDraft để stream và sendRichMessage cho tin nhắn cuối.
+    const beforeDmTurn = calls.length;
+    await botService.handleUpdate({
+      update_id: 29,
+      message: {
+        message_id: 208,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 777, type: "private" },
+        from: { id: 888 },
+        text: "kiểm tra DM rich stream",
+      },
+    });
+    const dmFinalRich = await waitFor(() =>
+      calls
+        .slice(beforeDmTurn)
+        .find((c) => c.url.endsWith("/sendRichMessage") && c.body.rich_message?.markdown?.includes('"effort"')),
+    );
+    assert.ok(dmFinalRich);
+    assert.ok(
+      calls.slice(beforeDmTurn).some((c) => c.url.endsWith("/sendRichMessageDraft") && c.body.can_stop === true),
+    );
+
+    // Kiểm tra sự kiện stopped_message_generation không làm crash và xử lý an toàn.
+    await botService.handleUpdate({
+      update_id: 30,
+      stopped_message_generation: {
+        chat: { id: 777 },
+        from: { id: 888 },
+        draft_id: 1,
+      },
+    });
   } finally {
     await codexClient.stop();
     db.close();

@@ -152,10 +152,88 @@ test("CodexHomeSynchronizer tách CODEX_HOME và lọc mặc định m365-copilo
     const { effectiveModel, configTomlPath } = syncer.sync(settingsStore.getInternal());
     assert.equal(effectiveModel, "gemini/gemini-2.5-flash");
     const toml = fs.readFileSync(configTomlPath, "utf8");
-    assert.match(toml, /openai_base_url = "http:\/\/127\.0\.0\.1:17841\/v1"/);
+    assert.match(toml, /openai_base_url = "http:\/\/127\.0\.0\.1:17841\/clients\/assistant\/v1"/);
     assert.match(toml, /\[mcp_servers\.assistant_telegram\]/);
     assert.equal(fs.existsSync(path.join(paths.codexHomeDir, "auth.json")), true);
     assert.equal(fs.existsSync(path.join(paths.codexHomeDir, "rules", "assistant.rules")), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CodexHomeSynchronizer quản lý kho skills riêng (workspace > extraDirs > host) và dọn symlink cũ", () => {
+  const { root, homeDir, paths } = createTempEnv();
+  try {
+    const writeSkill = (baseDir, name, desc) => {
+      const dir = path.join(baseDir, name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${desc}\n---\nBody`, "utf8");
+      return dir;
+    };
+
+    // Host skills: gemini-image (kế thừa mặc định) + dev-only (KHÔNG kế thừa)
+    writeSkill(paths.hostCodexSkillsDir, "gemini-image", "Host Gemini Image");
+    writeSkill(paths.hostCodexSkillsDir, "dev-only", "Chỉ dùng cho VS Code");
+
+    // Workspace skill riêng của Trợ lý
+    const wsSkillDir = writeSkill(paths.assistantSkillsDir, "bao-cao-ngay", "Tổng hợp báo cáo ngày");
+
+    // Extra dir skill
+    const extraRoot = path.join(homeDir, "ExtraSkills");
+    writeSkill(extraRoot, "ghi-chu-hop", "Tóm tắt biên bản họp");
+
+    const settingsStore = new SettingsStore(paths);
+    settingsStore.update({
+      skills: {
+        extraDirs: [extraRoot],
+      },
+    });
+
+    const syncer = new CodexHomeSynchronizer(
+      paths,
+      "/tmp/fake-mcp.js",
+      () => "http://127.0.0.1:17920/internal/mcp",
+      () => "secret-xyz",
+    );
+
+    // Tạo sẵn một symlink rác để xác nhận sync() sẽ dọn sạch
+    const localSkillsDir = path.join(paths.codexHomeDir, "skills");
+    fs.mkdirSync(localSkillsDir, { recursive: true });
+    fs.symlinkSync(wsSkillDir, path.join(localSkillsDir, "stale-old-skill"), "dir");
+
+    syncer.sync(settingsStore.getInternal());
+
+    const managed = syncer.listManagedSkills(settingsStore.getInternal());
+    assert.deepEqual(
+      managed.map((s) => `${s.name}:${s.source}:${s.enabled}`),
+      [
+        "bao-cao-ngay:workspace:true",
+        "gemini-image:host:true",
+        "ghi-chu-hop:extra:true",
+      ],
+    );
+    assert.equal(fs.existsSync(path.join(localSkillsDir, "bao-cao-ngay")), true);
+    assert.equal(fs.existsSync(path.join(localSkillsDir, "gemini-image")), true);
+    assert.equal(fs.existsSync(path.join(localSkillsDir, "ghi-chu-hop")), true);
+    assert.equal(fs.existsSync(path.join(localSkillsDir, "dev-only")), false);
+    assert.equal(fs.existsSync(path.join(localSkillsDir, "stale-old-skill")), false);
+
+    // Tắt 1 skill bằng disabledSkills -> symlink phải bị gỡ
+    settingsStore.update({ skills: { disabledSkills: ["ghi-chu-hop"] } });
+    syncer.sync(settingsStore.getInternal());
+    assert.equal(fs.existsSync(path.join(localSkillsDir, "ghi-chu-hop")), false);
+
+    // MemoryLoader nén denylist, bỏ notes.md rỗng mặc định và nhắc tool_search("assistant_telegram")
+    const memory = new MemoryLoader(paths);
+    const devInstructions = memory.buildDeveloperInstructions({
+      threadToken: "tok-123",
+      allowedRoots: [path.join(homeDir, "Documents")],
+      hardDenylistSummary: ["~/.ssh", "~/.aws"],
+    });
+    assert.match(devInstructions, /tool_search/);
+    assert.match(devInstructions, /assistant_telegram/);
+    assert.match(devInstructions, /~\/\.ssh, ~\/\.aws/);
+    assert.doesNotMatch(devInstructions, /# Ghi chú dài hạn/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
