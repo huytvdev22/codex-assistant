@@ -211,6 +211,8 @@ export class AdminServer {
       return;
     }
 
+    this.deps.getTelegramBot().markThreadActivity?.(thread.chatId, thread.topicId);
+
     this.deps.auditStore.log({
       kind: "telegram.file_sent",
       threadKey: thread.threadKey,

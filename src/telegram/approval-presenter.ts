@@ -17,12 +17,18 @@ function parseRpcId(raw: string): JsonRpcId {
 }
 
 export class ApprovalPresenter {
+  private onMessageSent: ((chatId: string, topicId: number | null) => void) | null = null;
+
   constructor(
     private readonly apiClient: TelegramApiClient,
     private readonly approvalStore: ApprovalStore,
     private readonly codexClient: CodexAppServerClient,
     private readonly auditStore: AuditStore,
   ) {}
+
+  setOnMessageSent(hook: (chatId: string, topicId: number | null) => void): void {
+    this.onMessageSent = hook;
+  }
 
   async handleServerRequest(
     botToken: string,
@@ -62,6 +68,7 @@ export class ApprovalPresenter {
         sendRes.result.message_id,
         textHtml,
       );
+      this.onMessageSent?.(chatId, topicId);
     }
   }
 
@@ -265,6 +272,9 @@ export class ApprovalPresenter {
         record.approvalToken,
         promptRes.ok ? (promptRes.result?.message_id ?? null) : null,
       );
+      if (promptRes.ok) {
+        this.onMessageSent?.(record.chatId, record.topicId);
+      }
       return true;
     }
 
@@ -399,22 +409,30 @@ export class ApprovalPresenter {
     record: ApprovalRecord,
     label: string,
   ): Promise<void> {
-    if (!record.messageId) return;
-    if (record.summaryHtml) {
-      await this.apiClient.editMessageText({
-        botToken,
-        chatId: record.chatId,
-        messageId: record.messageId,
-        textHtml: `${record.summaryHtml}\n\n<b>${escapeTelegramHtml(label)}</b>`,
-        replyMarkup: { inline_keyboard: [] },
-      });
-    } else {
-      await this.apiClient.editMessageReplyMarkup({
-        botToken,
-        chatId: record.chatId,
-        messageId: record.messageId,
-        replyMarkup: { inline_keyboard: [] },
-      });
+    if (record.promptMessageId) {
+      await this.apiClient
+        .deleteMessage({
+          botToken,
+          chatId: record.chatId,
+          messageId: record.promptMessageId,
+        })
+        .catch(() => {});
     }
+
+    if (!record.messageId) return;
+    const delRes = await this.apiClient.deleteMessage({
+      botToken,
+      chatId: record.chatId,
+      messageId: record.messageId,
+    });
+    if (delRes.ok) return;
+
+    await this.apiClient.editMessageText({
+      botToken,
+      chatId: record.chatId,
+      messageId: record.messageId,
+      textHtml: `<b>${escapeTelegramHtml(label)}</b>`,
+      replyMarkup: { inline_keyboard: [] },
+    });
   }
 }

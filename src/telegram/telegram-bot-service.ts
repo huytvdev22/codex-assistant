@@ -114,6 +114,10 @@ export class TelegramBotService {
     { name: string; path: string; expiresAt: number }
   >();
   private readonly skillMenuCache = new Map<string, v2.SkillMetadata[]>();
+  private readonly activePlaceholderByThread = new Map<
+    string,
+    { messageId: number; dirty: boolean }
+  >();
   private status: TelegramPollingStatus = {
     state: "stopped",
     lastPollAt: null,
@@ -131,7 +135,19 @@ export class TelegramBotService {
     private readonly homeSync: CodexHomeSynchronizer,
     private readonly auditStore: AuditStore,
     private readonly logger: Pick<Console, "info" | "warn" | "error"> = console,
-  ) {}
+  ) {
+    this.approvalPresenter.setOnMessageSent?.((chatId, topicId) => {
+      this.markThreadActivity(chatId, topicId);
+    });
+  }
+
+  markThreadActivity(chatId: string, topicId: number | null): void {
+    const threadKey = buildThreadKey(chatId, topicId);
+    const active = this.activePlaceholderByThread.get(threadKey);
+    if (active) {
+      active.dirty = true;
+    }
+  }
 
   setMemoryLoader(loader: MemoryLoader): void {
     this.memoryLoader = loader;
@@ -546,6 +562,8 @@ export class TelegramBotService {
     const rawText = String(message.text || message.caption || "").trim();
     const replyMsg = message.reply_to_message as Record<string, unknown> | undefined;
     const replyToId = (replyMsg as { message_id?: number } | undefined)?.message_id ?? null;
+
+    this.markThreadActivity(chatId, topicId);
 
     if (rawText && !rawText.startsWith("/")) {
       const handledInput = await this.approvalPresenter.tryHandleAwaitingTextInput(
@@ -1131,6 +1149,37 @@ export class TelegramBotService {
     });
   }
 
+  private async resolvePlaceholderForFinal(
+    botToken: string,
+    chatId: string,
+    threadKey: string,
+    placeholderId: number | null,
+  ): Promise<number | null> {
+    const state = this.activePlaceholderByThread.get(threadKey);
+    if (state && state.messageId === placeholderId) {
+      this.activePlaceholderByThread.delete(threadKey);
+    }
+    if (!placeholderId || !state?.dirty) {
+      return placeholderId;
+    }
+
+    const del = await this.apiClient
+      .deleteMessage({ botToken, chatId, messageId: placeholderId })
+      .catch(() => ({ ok: false }));
+    if (!del.ok) {
+      await this.apiClient
+        .editMessageText({
+          botToken,
+          chatId,
+          messageId: placeholderId,
+          textHtml: "✅ <i>Đã xử lý xong (xem kết quả bên dưới).</i>",
+          replyMarkup: { inline_keyboard: [] },
+        })
+        .catch(() => {});
+    }
+    return null;
+  }
+
   private async runAssistantTurn(params: {
     botToken: string;
     chatId: string;
@@ -1154,6 +1203,12 @@ export class TelegramBotService {
     });
 
     const placeholderId = placeholder.ok ? (placeholder.result?.message_id ?? null) : null;
+    if (placeholderId) {
+      this.activePlaceholderByThread.set(thread.threadKey, {
+        messageId: placeholderId,
+        dirty: false,
+      });
+    }
     let lastEditAt = 0;
     let lastRendered = "";
     let finished = false;
@@ -1168,6 +1223,37 @@ export class TelegramBotService {
       });
     }, 4500);
 
+    const deliverFinalText = async (
+      targetId: number | null,
+      options: {
+        textHtml: string;
+        parseMode?: "HTML" | "MarkdownV2";
+        fallbackPlainText?: string;
+      },
+    ): Promise<void> => {
+      if (targetId) {
+        await this.apiClient.editMessageText({
+          botToken: params.botToken,
+          chatId: params.chatId,
+          messageId: targetId,
+          textHtml: options.textHtml,
+          parseMode: options.parseMode,
+          fallbackPlainText: options.fallbackPlainText,
+          replyMarkup: { inline_keyboard: [] },
+        });
+      } else {
+        await this.apiClient.sendMessage({
+          botToken: params.botToken,
+          chatId: params.chatId,
+          topicId: params.topicId,
+          replyToMessageId: params.replyToMessageId,
+          textHtml: options.textHtml,
+          parseMode: options.parseMode,
+          fallbackPlainText: options.fallbackPlainText,
+        });
+      }
+    };
+
     try {
       const result = await this.turnQueue.enqueueTurn({
         chatId: params.chatId,
@@ -1178,6 +1264,7 @@ export class TelegramBotService {
         skills: params.skills,
         onProgress: (evt) => {
           if (finished || !placeholderId) return;
+          if (this.activePlaceholderByThread.get(thread.threadKey)?.dirty) return;
           const now = Date.now();
           if (now - lastEditAt < PROGRESS_EDIT_THROTTLE_MS && evt.type === "delta") {
             return;
@@ -1192,7 +1279,7 @@ export class TelegramBotService {
           lastRendered = nextHtml;
           editChain = editChain
             .then(async () => {
-              if (finished) return;
+              if (finished || this.activePlaceholderByThread.get(thread.threadKey)?.dirty) return;
               await this.apiClient.editMessageText({
                 botToken: params.botToken,
                 chatId: params.chatId,
@@ -1209,6 +1296,12 @@ export class TelegramBotService {
 
       finished = true;
       await editChain;
+      const targetPlaceholderId = await this.resolvePlaceholderForFinal(
+        params.botToken,
+        params.chatId,
+        thread.threadKey,
+        placeholderId,
+      );
 
       const finalBody =
         result.status === "completed"
@@ -1223,55 +1316,18 @@ export class TelegramBotService {
           : null;
 
       if (finalBody.length <= LONG_MESSAGE_THRESHOLD && convertedMdV2 && convertedMdV2.length <= 4096) {
-        if (placeholderId) {
-          await this.apiClient.editMessageText({
-            botToken: params.botToken,
-            chatId: params.chatId,
-            messageId: placeholderId,
-            textHtml: convertedMdV2,
-            parseMode: "MarkdownV2",
-            fallbackPlainText: finalBody,
-            replyMarkup: { inline_keyboard: [] },
-          });
-        } else {
-          await this.apiClient.sendMessage({
-            botToken: params.botToken,
-            chatId: params.chatId,
-            topicId: params.topicId,
-            textHtml: convertedMdV2,
-            parseMode: "MarkdownV2",
-            fallbackPlainText: finalBody,
-          });
-        }
+        await deliverFinalText(targetPlaceholderId, {
+          textHtml: convertedMdV2,
+          parseMode: "MarkdownV2",
+          fallbackPlainText: finalBody,
+        });
       } else if (finalBody.length <= LONG_MESSAGE_THRESHOLD) {
-        const html = escapeTelegramHtml(finalBody);
-        if (placeholderId) {
-          await this.apiClient.editMessageText({
-            botToken: params.botToken,
-            chatId: params.chatId,
-            messageId: placeholderId,
-            textHtml: html,
-            replyMarkup: { inline_keyboard: [] },
-          });
-        } else {
-          await this.apiClient.sendMessage({
-            botToken: params.botToken,
-            chatId: params.chatId,
-            topicId: params.topicId,
-            textHtml: html,
-          });
-        }
+        await deliverFinalText(targetPlaceholderId, {
+          textHtml: escapeTelegramHtml(finalBody),
+        });
       } else {
         const excerpt = `${escapeTelegramHtml(finalBody.slice(0, 1500))}...\n\n📄 <i>Nội dung đầy đủ được đính kèm bên dưới.</i>`;
-        if (placeholderId) {
-          await this.apiClient.editMessageText({
-            botToken: params.botToken,
-            chatId: params.chatId,
-            messageId: placeholderId,
-            textHtml: excerpt,
-            replyMarkup: { inline_keyboard: [] },
-          });
-        }
+        await deliverFinalText(targetPlaceholderId, { textHtml: excerpt });
         await this.apiClient.sendDocumentBuffer({
           botToken: params.botToken,
           chatId: params.chatId,
@@ -1284,16 +1340,16 @@ export class TelegramBotService {
     } catch (error) {
       finished = true;
       await editChain;
+      const targetPlaceholderId = await this.resolvePlaceholderForFinal(
+        params.botToken,
+        params.chatId,
+        thread.threadKey,
+        placeholderId,
+      );
       const msg = error instanceof Error ? error.message : String(error);
-      if (placeholderId) {
-        await this.apiClient.editMessageText({
-          botToken: params.botToken,
-          chatId: params.chatId,
-          messageId: placeholderId,
-          textHtml: `❌ <b>Lỗi xử lý:</b> ${escapeTelegramHtml(msg)}`,
-          replyMarkup: { inline_keyboard: [] },
-        });
-      }
+      await deliverFinalText(targetPlaceholderId, {
+        textHtml: `❌ <b>Lỗi xử lý:</b> ${escapeTelegramHtml(msg)}`,
+      });
     } finally {
       clearInterval(typingTimer);
     }

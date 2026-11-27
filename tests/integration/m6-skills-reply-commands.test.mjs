@@ -128,6 +128,20 @@ rl.on("line", (line) => {
     const skillNames = inputs.filter((i) => i.type === "skill").map((i) => i.name);
     const imagePaths = inputs.filter((i) => i.type === "localImage").map((i) => i.path);
     send({ id: msg.id, result: { turn: { id: turnId } } });
+    if (text.includes("NEED_APPROVAL")) {
+      send({
+        id: 900 + turnCounter,
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId,
+          turnId,
+          itemId: "item_cmd_" + turnCounter,
+          command: "agent-desktop screenshot",
+          cwd: "/tmp",
+        },
+      });
+      return;
+    }
     setTimeout(() => {
       send({
         method: "item/agentMessage/delta",
@@ -143,6 +157,24 @@ rl.on("line", (line) => {
         params: { threadId, turn: { id: turnId, status: "completed", error: null } },
       });
     }, 10);
+    return;
+  }
+
+  if (msg.id >= 900 && msg.result) {
+    const turnId = "turn_" + (msg.id - 900);
+    send({
+      method: "item/agentMessage/delta",
+      params: {
+        threadId: "thr_m6_1",
+        turnId,
+        itemId: "msg_apr_" + turnId,
+        delta: "Đã chụp màn hình xong!",
+      },
+    });
+    send({
+      method: "turn/completed",
+      params: { threadId: "thr_m6_1", turn: { id: turnId, status: "completed", error: null } },
+    });
   }
 });
 `;
@@ -399,6 +431,196 @@ test("M6: /skills, chọn skill 1 lần, $skill, reply context (quote + tệp + 
     assert.ok(limitsMsg.text.includes("gemini"));
     assert.ok(limitsMsg.text.includes("90%"));
     assert.ok(limitsMsg.text.includes("⚠️"));
+  } finally {
+    await codexClient.stop();
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("M6: Xóa thẻ duyệt sau khi phê duyệt (fallback 1 dòng) và gửi tin nhắn cuối xuống đáy khi có chen ngang", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-assistant-m6-apr-"));
+  const mockScriptPath = path.join(root, "mock-app-server.cjs");
+  fs.writeFileSync(mockScriptPath, MOCK_SKILLS_APP_SERVER_JS, "utf8");
+
+  const homeDir = path.join(root, "home");
+  fs.mkdirSync(path.join(homeDir, ".codex-m365-copilot"), { recursive: true });
+  fs.writeFileSync(
+    path.join(homeDir, ".codex-m365-copilot", "catalog.json"),
+    JSON.stringify({ models: [{ slug: "gemini/gemini-2.5-flash", display_name: "Gemini" }] }),
+    "utf8",
+  );
+
+  const calls = [];
+  let failDeleteForId = null;
+  const fakeFetch = async (url, init) => {
+    const strUrl = String(url);
+    const body = init?.body ? JSON.parse(String(init.body)) : {};
+    calls.push({ url: strUrl, body });
+    if (strUrl.endsWith("/deleteMessage") && body.message_id === failDeleteForId) {
+      return new Response(
+        JSON.stringify({ ok: false, error_code: 400, description: "message can't be deleted" }),
+        { status: 400 },
+      );
+    }
+    return new Response(
+      JSON.stringify({ ok: true, result: { message_id: calls.length } }),
+      { status: 200 },
+    );
+  };
+
+  const paths = resolveAssistantPaths({
+    homeDir,
+    dataDir: path.join(homeDir, ".codex-assistant"),
+    workspaceDir: path.join(homeDir, "CodexAssistant"),
+  });
+  const db = new AssistantDatabase(paths.databasePath);
+  const settingsStore = new SettingsStore(paths);
+  settingsStore.update({
+    telegram: {
+      botToken: "123456:TEST_TOKEN",
+      allowedChatId: "777",
+      allowedUserId: "888",
+    },
+  });
+
+  const threadStore = new ThreadStore(db.db);
+  const approvalStore = new ApprovalStore(db.db);
+  const tgState = new TelegramStateStore(db.db);
+  const auditStore = new AuditStore(db.db);
+  const memoryLoader = new MemoryLoader(paths);
+  const pathPolicy = new PathPolicy(paths, () => settingsStore.getInternal().security.allowedRoots);
+  const homeSync = new CodexHomeSynchronizer(
+    paths,
+    "/tmp/mcp.js",
+    () => "http://127.0.0.1:17920/internal/mcp",
+    () => "sec",
+  );
+  const codexClient = new CodexAppServerClient({
+    codexHomeDir: paths.codexHomeDir,
+    command: process.execPath,
+    args: [mockScriptPath],
+  });
+  const turnQueue = new TurnQueueManager(
+    codexClient,
+    paths,
+    settingsStore,
+    homeSync,
+    threadStore,
+    memoryLoader,
+    pathPolicy,
+    auditStore,
+  );
+  const apiClient = new TelegramApiClient({ fetchImpl: fakeFetch });
+  const approvalPresenter = new ApprovalPresenter(apiClient, approvalStore, codexClient, auditStore);
+  const inboxDownloader = new InboxDownloader(paths, apiClient);
+  const botService = new TelegramBotService(
+    apiClient,
+    settingsStore,
+    tgState,
+    threadStore,
+    turnQueue,
+    approvalPresenter,
+    inboxDownloader,
+    homeSync,
+    auditStore,
+  );
+
+  try {
+    await codexClient.ensureStarted();
+    // A. Kiểm tra ApprovalPresenter xóa thẻ duyệt sau khi bấm nút.
+    const thread = threadStore.getOrCreate("777", 42, "Chung");
+    await approvalPresenter.handleServerRequest(
+      "123456:TEST_TOKEN",
+      "777",
+      {
+        id: 1,
+        method: "item/commandExecution/requestApproval",
+        params: { command: "ls -la", cwd: "/tmp" },
+      },
+      thread,
+    );
+    const aprRecord1 = approvalStore.listPending()[0];
+    await approvalPresenter.handleCallback("123456:TEST_TOKEN", "cb_a1", "ap", "ok", aprRecord1.approvalToken);
+    assert.ok(
+      calls.some((c) => c.url.endsWith("/deleteMessage") && c.body.message_id === aprRecord1.messageId),
+    );
+
+    // B. Nếu deleteMessage thất bại -> thu gọn thành 1 dòng ngắn gọn (không giữ <pre>command</pre>).
+    await approvalPresenter.handleServerRequest(
+      "123456:TEST_TOKEN",
+      "777",
+      {
+        id: 2,
+        method: "item/commandExecution/requestApproval",
+        params: { command: "echo sensitive_long_command", cwd: "/tmp" },
+      },
+      thread,
+    );
+    const aprRecord2 = approvalStore.listPending()[0];
+    failDeleteForId = aprRecord2.messageId;
+    await approvalPresenter.handleCallback("123456:TEST_TOKEN", "cb_a2", "ap", "ses", aprRecord2.approvalToken);
+    const compactedEdit = calls.find(
+      (c) => c.url.endsWith("/editMessageText") && c.body.message_id === aprRecord2.messageId,
+    );
+    assert.ok(compactedEdit);
+    assert.equal(compactedEdit.body.text, "<b>✅ Đã cho phép cả phiên</b>");
+
+    // C. End-to-end: turn gửi NEED_APPROVAL -> ApprovalPresenter gửi thẻ duyệt -> user bấm duyệt (xóa thẻ duyệt)
+    //    -> turn xong xóa placeholder cũ và sendMessage kết quả cuối ở dưới cùng.
+    turnQueue.setServerRequestHandler(async (req, reqThread) => {
+      await approvalPresenter.handleServerRequest("123456:TEST_TOKEN", "777", req, reqThread);
+    });
+    const beforeTurn = calls.length;
+    await botService.handleUpdate({
+      update_id: 20,
+      message: {
+        message_id: 200,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 777, type: "supergroup", is_forum: true },
+        from: { id: 888 },
+        message_thread_id: 42,
+        is_topic_message: true,
+        text: "NEED_APPROVAL chụp màn hình giúp tôi",
+      },
+    });
+    const placeholderCall = await waitFor(() =>
+      calls.slice(beforeTurn).find((c) => c.url.endsWith("/sendMessage") && c.body.text.includes("Đang xếp hàng")),
+    );
+    const placeholderMsgId = calls.indexOf(placeholderCall) + 1;
+
+    const pendingCard = await waitFor(() => approvalStore.listPending().find((a) => a.messageId));
+    await botService.handleUpdate({
+      update_id: 21,
+      callback_query: {
+        id: "cb_e2e_ok",
+        from: { id: 888 },
+        data: `ap:ok:${pendingCard.approvalToken}`,
+        message: {
+          chat: { id: 777 },
+          message_thread_id: 42,
+          is_topic_message: true,
+          message_id: pendingCard.messageId,
+        },
+      },
+    });
+
+    const finalSend = await waitFor(() =>
+      calls
+        .slice(beforeTurn)
+        .find((c) => c.url.endsWith("/sendMessage") && c.body.text.includes("Đã chụp màn hình xong")),
+    );
+    assert.ok(finalSend);
+    assert.ok(
+      calls
+        .slice(beforeTurn)
+        .some((c) => c.url.endsWith("/deleteMessage") && c.body.message_id === pendingCard.messageId),
+    );
+    assert.ok(
+      calls
+        .slice(beforeTurn)
+        .some((c) => c.url.endsWith("/deleteMessage") && c.body.message_id === placeholderMsgId),
+    );
   } finally {
     await codexClient.stop();
     db.close();

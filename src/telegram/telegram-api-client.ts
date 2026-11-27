@@ -227,6 +227,17 @@ export class TelegramApiClient {
     });
   }
 
+  async deleteMessage(params: {
+    botToken: string;
+    chatId: string;
+    messageId: number;
+  }): Promise<TelegramApiResult<boolean>> {
+    return this.callApi<boolean>(params.botToken, "deleteMessage", {
+      chat_id: String(params.chatId),
+      message_id: Number(params.messageId),
+    });
+  }
+
   async answerCallbackQuery(params: {
     botToken: string;
     callbackQueryId: string;
