@@ -118,8 +118,40 @@ export class TelegramApiClient {
   async setMyCommands(
     botToken: string,
     commands: Array<{ command: string; description: string }>,
+    scope?: { type: string; chat_id?: string | number; user_id?: number },
   ): Promise<TelegramApiResult<boolean>> {
-    return this.callApi(botToken, "setMyCommands", { commands });
+    const payload: Record<string, unknown> = { commands };
+    if (scope) {
+      payload.scope = scope;
+    }
+    return this.callApi(botToken, "setMyCommands", payload);
+  }
+
+  async pinChatMessage(params: {
+    botToken: string;
+    chatId: string;
+    messageId: number;
+    disableNotification?: boolean;
+  }): Promise<TelegramApiResult<boolean>> {
+    return this.callApi<boolean>(params.botToken, "pinChatMessage", {
+      chat_id: String(params.chatId),
+      message_id: Number(params.messageId),
+      disable_notification: params.disableNotification ?? true,
+    });
+  }
+
+  async unpinChatMessage(params: {
+    botToken: string;
+    chatId: string;
+    messageId?: number;
+  }): Promise<TelegramApiResult<boolean>> {
+    const body: Record<string, unknown> = {
+      chat_id: String(params.chatId),
+    };
+    if (params.messageId !== undefined) {
+      body.message_id = Number(params.messageId);
+    }
+    return this.callApi<boolean>(params.botToken, "unpinChatMessage", body);
   }
 
   async setChatMenuButton(

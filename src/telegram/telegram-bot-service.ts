@@ -56,6 +56,7 @@ function buildCommandMenuMarkup(): InlineKeyboardMarkup {
         { text: "⏹ Dừng lượt", callback_data: "cmd:stop" },
         { text: "❓ Trợ giúp", callback_data: "cmd:help" },
       ],
+      [{ text: "📌 Ghim Menu lên đầu", callback_data: "cmd:pin" }],
     ],
   };
 }
@@ -285,22 +286,24 @@ export class TelegramBotService {
   }
 
   private async registerCommands(botToken: string): Promise<void> {
+    const commands = [
+      { command: "menu", description: "Mở bảng nút bấm chọn nhanh lệnh" },
+      { command: "status", description: "Xem trạng thái trợ lý & lượt chạy" },
+      { command: "thinking", description: "Chọn mức độ thinking (low/medium/high)" },
+      { command: "skills", description: "Xem & gắn skill cho tin kế tiếp" },
+      { command: "mcp", description: "Trạng thái các MCP server" },
+      { command: "memory", description: "Xem bộ nhớ trợ lý" },
+      { command: "remember", description: "Ghi nhớ nhanh vào notes.md" },
+      { command: "limits", description: "Xem quota tài khoản AI Web" },
+      { command: "model", description: "Đổi model AI cho luồng hiện tại" },
+      { command: "new", description: "Bắt đầu cuộc hội thoại mới" },
+      { command: "threads", description: "Danh sách các luồng/Topic" },
+      { command: "stop", description: "Dừng lượt xử lý đang chạy" },
+      { command: "help", description: "Hướng dẫn sử dụng" },
+    ];
     await Promise.allSettled([
-      this.apiClient.setMyCommands(botToken, [
-        { command: "menu", description: "Mở bảng nút bấm chọn nhanh lệnh" },
-        { command: "status", description: "Xem trạng thái trợ lý & lượt chạy" },
-        { command: "thinking", description: "Chọn mức độ thinking (low/medium/high)" },
-        { command: "skills", description: "Xem & gắn skill cho tin kế tiếp" },
-        { command: "mcp", description: "Trạng thái các MCP server" },
-        { command: "memory", description: "Xem bộ nhớ trợ lý" },
-        { command: "remember", description: "Ghi nhớ nhanh vào notes.md" },
-        { command: "limits", description: "Xem quota tài khoản AI Web" },
-        { command: "model", description: "Đổi model AI cho luồng hiện tại" },
-        { command: "new", description: "Bắt đầu cuộc hội thoại mới" },
-        { command: "threads", description: "Danh sách các luồng/Topic" },
-        { command: "stop", description: "Dừng lượt xử lý đang chạy" },
-        { command: "help", description: "Hướng dẫn sử dụng" },
-      ]),
+      this.apiClient.setMyCommands(botToken, commands),
+      this.apiClient.setMyCommands(botToken, commands, { type: "all_group_chats" }),
       this.apiClient.setChatMenuButton(botToken, { type: "commands" }),
     ]);
   }
@@ -921,6 +924,32 @@ export class TelegramBotService {
     if (commandName === "menu") {
       await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
       await this.handleMenuCommand(botToken, chatId, topicId, messageId);
+      return;
+    }
+
+    if (commandName === "pin") {
+      if (!messageId) {
+        await this.apiClient.answerCallbackQuery({
+          botToken,
+          callbackQueryId: cbId,
+          text: "Không xác định được tin nhắn Menu để ghim.",
+        });
+        return;
+      }
+      const pinRes = await this.apiClient.pinChatMessage({
+        botToken,
+        chatId,
+        messageId,
+        disableNotification: true,
+      });
+      await this.apiClient.answerCallbackQuery({
+        botToken,
+        callbackQueryId: cbId,
+        text: pinRes.ok
+          ? "📌 Đã ghim Menu lên đầu Topic/Nhóm!"
+          : `⚠️ Không thể ghim Menu: ${pinRes.error || 'Hãy cấp quyền "Pin Messages" cho Bot.'}`,
+        showAlert: !pinRes.ok,
+      });
       return;
     }
 

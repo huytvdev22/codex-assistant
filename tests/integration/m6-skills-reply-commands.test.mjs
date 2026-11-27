@@ -454,10 +454,11 @@ test("M6: /skills, chọn skill 1 lần, $skill, reply context (quote + tệp + 
     await waitFor(() => sentTelegramCalls.some((c) => c.url.endsWith("/setChatMenuButton")));
     botService.stop();
 
-    const setCmdCall = sentTelegramCalls.find((c) => c.url.endsWith("/setMyCommands"));
+    const setCmdCalls = sentTelegramCalls.filter((c) => c.url.endsWith("/setMyCommands"));
     const setMenuBtnCall = sentTelegramCalls.find((c) => c.url.endsWith("/setChatMenuButton"));
-    assert.ok(setCmdCall);
-    assert.equal(setCmdCall.body.commands[0].command, "menu");
+    assert.ok(setCmdCalls.length >= 2);
+    assert.equal(setCmdCalls[0].body.commands[0].command, "menu");
+    assert.ok(setCmdCalls.some((c) => c.body.scope?.type === "all_group_chats"));
     assert.ok(setMenuBtnCall);
     assert.deepEqual(setMenuBtnCall.body.menu_button, { type: "commands" });
 
@@ -481,6 +482,7 @@ test("M6: /skills, chọn skill 1 lần, $skill, reply context (quote + tệp + 
       "cmd:new",
       "cmd:stop",
       "cmd:help",
+      "cmd:pin",
     ]) {
       assert.ok(allMenuCallbacks.includes(expected), `Thiếu nút ${expected}`);
     }
@@ -491,7 +493,7 @@ test("M6: /skills, chọn skill 1 lần, $skill, reply context (quote + tệp + 
     });
     const startMsg = sentTelegramCalls.at(-1).body;
     assert.ok(startMsg.text.includes("/menu"));
-    assert.equal(startMsg.reply_markup.inline_keyboard.length, 4);
+    assert.equal(startMsg.reply_markup.inline_keyboard.length, 5);
 
     await botService.handleUpdate({
       update_id: 12,
@@ -554,7 +556,26 @@ test("M6: /skills, chọn skill 1 lần, $skill, reply context (quote + tệp + 
     const backEdit = sentTelegramCalls.at(-1);
     assert.ok(backEdit.url.endsWith("/editMessageText"));
     assert.ok(backEdit.body.text.includes("Menu lệnh nhanh"));
-    assert.equal(backEdit.body.reply_markup.inline_keyboard.length, 4);
+    assert.equal(backEdit.body.reply_markup.inline_keyboard.length, 5);
+    assert.ok(
+      backEdit.body.reply_markup.inline_keyboard
+        .flat()
+        .some((b) => b.callback_data === "cmd:pin"),
+    );
+
+    await botService.handleUpdate({
+      update_id: 151,
+      callback_query: {
+        id: "cb_cmd_pin",
+        from: { id: 888 },
+        data: "cmd:pin",
+        message: { chat: { id: 777 }, message_thread_id: 42, is_topic_message: true, message_id: 107 },
+      },
+    });
+    const pinCall = sentTelegramCalls.find((c) => c.url.endsWith("/pinChatMessage"));
+    assert.ok(pinCall);
+    assert.equal(pinCall.body.message_id, 107);
+    assert.equal(pinCall.body.disable_notification, true);
 
     threadStore.setCodexThreadId("777:topic:42", "thr_reset_me");
     await botService.handleUpdate({
