@@ -12,11 +12,16 @@ import {
   type ReasoningEffortLevel,
   type ThreadStore,
 } from "../db/thread-store.js";
-import type { GatewayHealthWatcher } from "../gateway/gateway-health-watcher.js";
+import type { GatewayHealthWatcher, GatewayLimitEntry } from "../gateway/gateway-health-watcher.js";
 import type { MemoryLoader } from "../memory/memory-loader.js";
 import type { ApprovalPresenter } from "./approval-presenter.js";
 import type { InboxDownloader } from "./inbox-downloader.js";
-import { formatLimitsHtml } from "./limits-formatter.js";
+import {
+  buildLimitsReplyMarkup,
+  formatLimitsDashboard,
+  parseLimitsFilter,
+  type LimitsFilter,
+} from "./limits-formatter.js";
 import { escapeTelegramHtml, sanitizeToken, type TelegramApiClient } from "./telegram-api-client.js";
 import {
   buildTurnReplyMarkup,
@@ -40,6 +45,8 @@ const RICH_MESSAGE_MAX_CHARS = 28000;
 const LONG_MESSAGE_THRESHOLD = 3500;
 const STREAM_PREVIEW_MAX_CHARS = 3500;
 const SKILL_SELECTION_TTL_MS = 10 * 60 * 1000;
+const LIMITS_SNAPSHOT_TTL_MS = 60 * 1000;
+const LIMITS_SNAPSHOT_MAX_ENTRIES = 50;
 const REPLY_TEXT_MAX_CHARS = 2000;
 const TELEGRAM_CALLBACK_MAX_BYTES = 64;
 
@@ -215,6 +222,10 @@ export class TelegramBotService {
     { name: string; path: string; expiresAt: number }
   >();
   private readonly skillMenuCache = new Map<string, v2.SkillMetadata[]>();
+  private readonly limitsSnapshotCache = new Map<
+    string,
+    { entries: GatewayLimitEntry[]; fetchedAtMs: number }
+  >();
   private readonly activePlaceholderByThread = new Map<
     string,
     { messageId: number; dirty: boolean }
@@ -817,6 +828,44 @@ export class TelegramBotService {
       return;
     }
 
+    if (prefix === "lim") {
+      const { chatId, topicId, messageId } = extractChatContext(msg as Record<string, unknown> | undefined);
+      if (!chatId) return;
+      if (action !== "f" && action !== "p" && action !== "r") {
+        await this.apiClient.answerCallbackQuery({
+          botToken,
+          callbackQueryId: cbId,
+          text: "Thao tác quota không hợp lệ.",
+        });
+        return;
+      }
+      const filter = parseLimitsFilter(rest[0]);
+      const parsedPage = Number.parseInt(rest[1] ?? "0", 10);
+      const requestedPage = Number.isInteger(parsedPage) && parsedPage >= 0 ? parsedPage : 0;
+      const isRefresh = action === "r";
+      const targetPage = action === "f" ? 0 : requestedPage;
+
+      // Acknowledge ngay trước khi gọi Gateway để tránh Telegram callback query timeout khi mạng chậm.
+      await this.apiClient.answerCallbackQuery({
+        botToken,
+        callbackQueryId: cbId,
+        ...(isRefresh ? { text: "Đang làm mới quota..." } : {}),
+      });
+      await this.handleLimitsCommand(
+        botToken,
+        chatId,
+        topicId,
+        settings.gateway.limitWarnThresholdPercent,
+        messageId,
+        {
+          filter,
+          page: targetPage,
+          useCache: !isRefresh,
+        },
+      );
+      return;
+    }
+
     if (prefix === "cmd") {
       const { chatId, topicId, messageId } = extractChatContext(msg as Record<string, unknown> | undefined);
       if (!chatId) return;
@@ -1069,24 +1118,25 @@ export class TelegramBotService {
     editMessageId?: number | null;
     textHtml: string;
     replyMarkup?: unknown;
-  }): Promise<void> {
+  }): Promise<{ ok: boolean; error?: string }> {
     if (params.editMessageId) {
-      await this.apiClient.editMessageText({
+      const res = await this.apiClient.editMessageText({
         botToken: params.botToken,
         chatId: params.chatId,
         messageId: params.editMessageId,
         textHtml: params.textHtml,
         replyMarkup: params.replyMarkup ?? { inline_keyboard: [[MENU_BACK_BUTTON]] },
       });
-      return;
+      return res ?? { ok: true };
     }
-    await this.apiClient.sendMessage({
+    const res = await this.apiClient.sendMessage({
       botToken: params.botToken,
       chatId: params.chatId,
       topicId: params.topicId,
       textHtml: params.textHtml,
       ...(params.replyMarkup !== undefined ? { replyMarkup: params.replyMarkup } : {}),
     });
+    return res ?? { ok: true };
   }
 
   private async handleMenuCommandCallback(params: {
@@ -1776,13 +1826,47 @@ export class TelegramBotService {
     });
   }
 
+  private getCachedLimitsSnapshot(
+    threadKey: string,
+  ): { entries: GatewayLimitEntry[]; fetchedAtMs: number } | null {
+    const cached = this.limitsSnapshotCache.get(threadKey);
+    if (!cached) return null;
+    if (Date.now() - cached.fetchedAtMs > LIMITS_SNAPSHOT_TTL_MS) {
+      this.limitsSnapshotCache.delete(threadKey);
+      return null;
+    }
+    return cached;
+  }
+
+  private saveLimitsSnapshot(
+    threadKey: string,
+    entries: GatewayLimitEntry[],
+    fetchedAtMs: number,
+  ): void {
+    this.limitsSnapshotCache.delete(threadKey);
+    this.limitsSnapshotCache.set(threadKey, { entries, fetchedAtMs });
+    while (this.limitsSnapshotCache.size > LIMITS_SNAPSHOT_MAX_ENTRIES) {
+      const oldestKey = this.limitsSnapshotCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.limitsSnapshotCache.delete(oldestKey);
+    }
+  }
+
   private async handleLimitsCommand(
     botToken: string,
     chatId: string,
     topicId: number | null,
     warnThreshold: number,
     editMessageId: number | null = null,
-  ): Promise<void> {
+    options: {
+      filter?: LimitsFilter;
+      page?: number;
+      useCache?: boolean;
+    } = {},
+  ): Promise<{ ok: boolean; error?: string }> {
+    const filter = options.filter ?? "all";
+    const requestedPage = Math.max(0, Math.min(9999, Math.trunc(options.page ?? 0)));
+
     if (!this.gatewayWatcher) {
       await this.deliverMenuView({
         botToken,
@@ -1791,48 +1875,73 @@ export class TelegramBotService {
         editMessageId,
         textHtml: "⚠️ Gateway watcher chưa được gắn vào bot service.",
       });
-      return;
+      return { ok: false, error: "Gateway watcher chưa được gắn." };
     }
 
-    const result = await this.gatewayWatcher.fetchLimits();
-    if (!result.ok) {
-      await this.deliverMenuView({
-        botToken,
-        chatId,
-        topicId,
-        editMessageId,
-        textHtml: `❌ Không lấy được quota từ Gateway: ${escapeTelegramHtml(result.error || "Offline")}`,
-      });
-      return;
-    }
-    if (result.entries.length === 0) {
-      await this.deliverMenuView({
-        botToken,
-        chatId,
-        topicId,
-        editMessageId,
-        textHtml: "ℹ️ Gateway chưa trả về thông tin quota nào.",
-      });
-      return;
+    const threadKey = buildThreadKey(chatId, topicId);
+    const cached = options.useCache ? this.getCachedLimitsSnapshot(threadKey) : null;
+
+    let entries: GatewayLimitEntry[];
+    let fetchedAtMs: number;
+    if (cached) {
+      entries = cached.entries;
+      fetchedAtMs = cached.fetchedAtMs;
+    } else {
+      const result = await this.gatewayWatcher.fetchLimits();
+      if (!result.ok) {
+        await this.deliverMenuView({
+          botToken,
+          chatId,
+          topicId,
+          editMessageId,
+          textHtml: [
+            "📊 <b>AI QUOTA DASHBOARD</b>",
+            "",
+            "❌ <b>Không lấy được quota từ Gateway</b>",
+            `<code>${escapeTelegramHtml(result.error || "Offline")}</code>`,
+          ].join("\n"),
+          replyMarkup: {
+            inline_keyboard: [
+              [
+                { text: "🔄 Thử lại", callback_data: `lim:r:${filter}:${requestedPage}` },
+                MENU_BACK_BUTTON,
+              ],
+            ],
+          },
+        });
+        return { ok: false, error: result.error || "Offline" };
+      }
+      entries = result.entries;
+      fetchedAtMs = Date.now();
+      this.saveLimitsSnapshot(threadKey, entries, fetchedAtMs);
     }
 
-    const textHtml = formatLimitsHtml(result.entries, warnThreshold);
+    const dashboard = formatLimitsDashboard(entries, warnThreshold, {
+      filter,
+      page: requestedPage,
+      fetchedAt: fetchedAtMs,
+    });
+    const replyMarkup = buildLimitsReplyMarkup({
+      filter: dashboard.filter,
+      page: dashboard.page,
+      totalPages: dashboard.totalPages,
+    });
 
-    await this.deliverMenuView({
+    const delivery = await this.deliverMenuView({
       botToken,
       chatId,
       topicId,
       editMessageId,
-      textHtml,
-      replyMarkup: {
-        inline_keyboard: [
-          [
-            { text: "🔄 Làm mới", callback_data: "cmd:limits" },
-            MENU_BACK_BUTTON,
-          ],
-        ],
-      },
+      textHtml: dashboard.textHtml,
+      replyMarkup,
     });
+    if (!delivery.ok) {
+      return {
+        ok: false,
+        error: delivery.error || "Không thể cập nhật tin nhắn quota.",
+      };
+    }
+    return { ok: true };
   }
 
   private async resolvePlaceholderForFinal(

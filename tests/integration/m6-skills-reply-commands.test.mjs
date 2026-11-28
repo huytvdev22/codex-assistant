@@ -469,15 +469,26 @@ test("M6: /skills, chọn skill 1 lần, $skill, reply context (quote + tệp + 
     });
     assert.ok(sentTelegramCalls.at(-1).body.text.includes("profile.md"));
 
-    // 6. /limits -> hiển thị 90% kèm cảnh báo ⚠️
+    // 6. /limits -> hiển thị Quota Dashboard kèm 90%, cảnh báo ⚠️ và inline keyboard
     await botService.handleUpdate({
       update_id: 9,
       message: { ...topicMsgBase, message_id: 106, text: "/limits" },
     });
     const limitsMsg = sentTelegramCalls.at(-1).body;
-    assert.ok(limitsMsg.text.includes("gemini"));
+    assert.ok(limitsMsg.text.includes("AI QUOTA DASHBOARD"));
+    assert.ok(limitsMsg.text.includes("Gemini"));
     assert.ok(limitsMsg.text.includes("90%"));
     assert.ok(limitsMsg.text.includes("⚠️"));
+    assert.ok(limitsMsg.text.includes("GMT+7"));
+    assert.ok(Array.isArray(limitsMsg.reply_markup?.inline_keyboard));
+    assert.deepEqual(
+      limitsMsg.reply_markup.inline_keyboard[0].map((b) => b.callback_data),
+      ["lim:f:all:0", "lim:f:warnings:0"],
+    );
+    assert.deepEqual(
+      limitsMsg.reply_markup.inline_keyboard.at(-1).map((b) => b.callback_data),
+      ["lim:r:all:0", "cmd:menu"],
+    );
 
     // 7. Inline Menu (/menu, /start, setChatMenuButton, setMyCommands, cmd:*)
     botService.start();
@@ -568,10 +579,15 @@ test("M6: /skills, chọn skill 1 lần, $skill, reply context (quote + tệp + 
     });
     const limitsEdit = sentTelegramCalls.at(-1);
     assert.ok(limitsEdit.url.endsWith("/editMessageText"));
-    assert.ok(limitsEdit.body.text.includes("Quota tài khoản AI Web"));
+    assert.ok(limitsEdit.body.text.includes("AI QUOTA DASHBOARD"));
+    assert.ok(limitsEdit.body.text.includes("Gemini"));
     assert.deepEqual(
       limitsEdit.body.reply_markup.inline_keyboard[0].map((b) => b.callback_data),
-      ["cmd:limits", "cmd:menu"],
+      ["lim:f:all:0", "lim:f:warnings:0"],
+    );
+    assert.deepEqual(
+      limitsEdit.body.reply_markup.inline_keyboard.at(-1).map((b) => b.callback_data),
+      ["lim:r:all:0", "cmd:menu"],
     );
 
     await botService.handleUpdate({
