@@ -176,7 +176,10 @@ async function runDoctor(): Promise<void> {
   console.log("=== Chẩn đoán hệ thống 1.codex-assistant ===");
   console.log(`• Node.js: ${process.version}`);
   try {
-    const ver = execFileSync("codex", ["--version"], { encoding: "utf8" }).trim();
+    const ver = execFileSync("codex", ["--version"], {
+      encoding: "utf8",
+      shell: process.platform === "win32",
+    }).trim();
     console.log(`• Codex CLI: ${ver}`);
   } catch {
     console.error("❌ Không tìm thấy lệnh `codex` trong PATH.");
@@ -232,6 +235,9 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd === "install-launchd") {
+    if (process.platform !== "darwin") {
+      throw new Error("Lệnh install-launchd chỉ hỗ trợ macOS. Trên Windows/Linux, hãy chạy: node dist/cli.js start --daemon");
+    }
     execFileSync(process.execPath, [path.join(repoRoot, "scripts", "install-launchd.mjs")], {
       stdio: "inherit",
     });

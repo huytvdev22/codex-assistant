@@ -82,6 +82,7 @@ export class CodexAppServerClient extends EventEmitter {
 
     const child = spawn(command, args, {
       stdio: ["pipe", "pipe", "pipe"],
+      shell: process.platform === "win32" && !this.options.command,
       env: {
         ...process.env,
         CODEX_HOME: this.options.codexHomeDir,

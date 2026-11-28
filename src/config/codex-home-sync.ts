@@ -395,7 +395,7 @@ export class CodexHomeSynchronizer {
       } catch {
         // Chưa tồn tại — tạo mới bên dưới.
       }
-      fs.symlinkSync(skill.skillDir, linkPath, "dir");
+      fs.symlinkSync(skill.skillDir, linkPath, process.platform === "win32" ? "junction" : "dir");
     }
 
     // 2. Dọn sạch mọi symlink cũ không còn trong danh sách enabled.
