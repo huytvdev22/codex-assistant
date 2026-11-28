@@ -6,6 +6,7 @@ import { TurnQueueManager } from "./codex/turn-queue-manager.js";
 import { CodexHomeSynchronizer } from "./config/codex-home-sync.js";
 import { resolveAssistantPaths, type AssistantPaths } from "./config/paths.js";
 import { SettingsStore } from "./config/settings-store.js";
+import { ApprovalModeStore } from "./db/approval-mode-store.js";
 import { ApprovalStore } from "./db/approval-store.js";
 import { AuditStore } from "./db/audit-store.js";
 import { AssistantDatabase } from "./db/database.js";
@@ -15,6 +16,7 @@ import { TurnLogStore } from "./db/turn-log-store.js";
 import { GatewayHealthWatcher } from "./gateway/gateway-health-watcher.js";
 import { MemoryLoader } from "./memory/memory-loader.js";
 import { PathPolicy } from "./security/path-policy.js";
+import { handleRuntimeServerRequest } from "./security/runtime-approval-handler.js";
 import { ApprovalPresenter } from "./telegram/approval-presenter.js";
 import { InboxDownloader } from "./telegram/inbox-downloader.js";
 import { sanitizeToken, TelegramApiClient } from "./telegram/telegram-api-client.js";
@@ -42,6 +44,7 @@ export class AssistantDaemon {
   public readonly settingsStore: SettingsStore;
   public readonly threadStore: ThreadStore;
   public readonly approvalStore: ApprovalStore;
+  public readonly approvalModeStore: ApprovalModeStore;
   public readonly telegramStateStore: TelegramStateStore;
   public readonly auditStore: AuditStore;
   public readonly turnLogStore: TurnLogStore;
@@ -63,6 +66,7 @@ export class AssistantDaemon {
     this.settingsStore = new SettingsStore(paths);
     this.threadStore = new ThreadStore(this.database.db);
     this.approvalStore = new ApprovalStore(this.database.db);
+    this.approvalModeStore = new ApprovalModeStore(this.database.db);
     this.telegramStateStore = new TelegramStateStore(this.database.db);
     this.auditStore = new AuditStore(this.database.db);
     this.turnLogStore = new TurnLogStore(this.database.db);
@@ -136,17 +140,19 @@ export class AssistantDaemon {
       this.auditStore,
     );
 
-    this.turnQueue.setServerRequestHandler(async (req, thread) => {
-      const settings = this.settingsStore.getInternal();
-      if (!settings.telegram.botToken || !settings.telegram.allowedChatId) {
-        this.codexClient.respondErrorToServerRequest(req.id, "Telegram chưa được ghép nối.");
-        return;
-      }
-      await this.approvalPresenter.handleServerRequest(
-        settings.telegram.botToken,
-        settings.telegram.allowedChatId,
+    this.turnQueue.setServerRequestHandler(async (req, thread, context) => {
+      await handleRuntimeServerRequest(
+        {
+          settingsStore: this.settingsStore,
+          approvalModeStore: this.approvalModeStore,
+          pathPolicy: this.pathPolicy,
+          codexClient: this.codexClient,
+          approvalPresenter: this.approvalPresenter,
+          auditStore: this.auditStore,
+        },
         req,
         thread,
+        context,
       );
     });
 
@@ -161,6 +167,7 @@ export class AssistantDaemon {
     this.telegramBot.setMemoryLoader(this.memoryLoader);
     this.telegramBot.setGatewayWatcher(this.gatewayWatcher);
     this.telegramBot.setTurnLogStore(this.turnLogStore);
+    this.telegramBot.setApprovalModeStore(this.approvalModeStore);
   }
 
   async start(): Promise<void> {

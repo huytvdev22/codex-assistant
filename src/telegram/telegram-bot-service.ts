@@ -1,8 +1,15 @@
+import crypto from "node:crypto";
 import telegramifyMarkdown from "telegramify-markdown";
 import type { v2 } from "../codex/protocol/index.js";
 import type { TurnQueueManager, TurnSkillInput } from "../codex/turn-queue-manager.js";
 import { inferProviderFromSlug, type CodexHomeSynchronizer } from "../config/codex-home-sync.js";
 import type { SettingsStore } from "../config/settings-store.js";
+import {
+  buildApprovalUserScopeKey,
+  isApprovalMode,
+  type ApprovalMode,
+  type ApprovalModeStore,
+} from "../db/approval-mode-store.js";
 import type { AuditStore } from "../db/audit-store.js";
 import type { TelegramStateStore } from "../db/telegram-state-store.js";
 import type { TurnLogRecord, TurnLogStore } from "../db/turn-log-store.js";
@@ -49,6 +56,9 @@ const LIMITS_SNAPSHOT_TTL_MS = 60 * 1000;
 const LIMITS_SNAPSHOT_MAX_ENTRIES = 50;
 const REPLY_TEXT_MAX_CHARS = 2000;
 const TELEGRAM_CALLBACK_MAX_BYTES = 64;
+const APPROVAL_MENU_TTL_MS = 15 * 60 * 1000;
+const APPROVAL_FULL_CONFIRM_TTL_MS = 5 * 60 * 1000;
+const APPROVAL_SESSION_MAX_ENTRIES = 100;
 
 type MemoryTab = "notes" | "profile" | "preferences";
 type InlineButton = { text: string; callback_data: string };
@@ -80,9 +90,12 @@ function buildCommandMenuMarkup(): InlineKeyboardMarkup {
       [
         { text: "🆕 Phiên mới", callback_data: "cmd:new" },
         { text: "⏹ Dừng lượt", callback_data: "cmd:stop" },
-        { text: "❓ Trợ giúp", callback_data: "cmd:help" },
+        { text: "🛡️ Duyệt lệnh", callback_data: "cmd:approval" },
       ],
-      [{ text: "📌 Ghim Menu lên đầu", callback_data: "cmd:pin" }],
+      [
+        { text: "❓ Trợ giúp", callback_data: "cmd:help" },
+        { text: "📌 Ghim Menu lên đầu", callback_data: "cmd:pin" },
+      ],
     ],
   };
 }
@@ -102,6 +115,7 @@ function buildWelcomeHelpHtml(): string {
     "• /remember &lt;nội dung&gt; — Ghi nhớ nhanh vào notes.md",
     "• /limits — Xem quota tài khoản AI Web",
     "• /model — Chọn model AI cho luồng này",
+    "• /approval — Chọn chế độ duyệt thao tác (Ask / Approve for me / Full access)",
     "• /new — Tạo phiên hội thoại mới",
     "• /threads — Xem danh sách luồng/Topic",
     "• /stop — Dừng lượt đang chạy",
@@ -192,6 +206,89 @@ function renderMemoryMessage(tab: MemoryTab, content: string): { textHtml: strin
   };
 }
 
+function formatApprovalModeLabel(mode: ApprovalMode): string {
+  if (mode === "auto") return "Approve for me";
+  if (mode === "full") return "Full access";
+  return "Ask for approval";
+}
+
+function renderApprovalModeView(params: {
+  userId: string;
+  currentMode: ApprovalMode;
+  sessionToken: string;
+}): { textHtml: string; replyMarkup: InlineKeyboardMarkup } {
+  const { userId, currentMode, sessionToken } = params;
+  const currentLabel = formatApprovalModeLabel(currentMode);
+  const textHtml = [
+    "🛡️ <b>Chế độ duyệt thao tác (/approval)</b>",
+    `• Chế độ hiện tại: <b>${escapeTelegramHtml(currentLabel)}</b> (<code>${escapeTelegramHtml(currentMode)}</code>)`,
+    `• Áp dụng riêng cho người dùng Telegram: <code>${escapeTelegramHtml(userId)}</code> (mặc định: <code>ask</code>)`,
+    "",
+    "<b>Các lựa chọn:</b>",
+    "• <b>Ask for approval</b> (<code>ask</code>): Luôn hỏi xác nhận trước khi chạy lệnh hoặc sửa tệp cần duyệt.",
+    "• <b>Approve for me</b> (<code>auto</code>): Lưu cấu hình tự động duyệt thao tác thông thường trong phạm vi cho phép (lưu ý: mọi yêu cầu RPC duyệt hiện tại của Codex vẫn giữ xác nhận thủ công trên Telegram trừ khi bị Hard Denylist tự động từ chối).",
+    "• <b>Full access</b> (<code>full</code>): Lưu cấu hình tự động duyệt ở mức cao nhất (yêu cầu xác nhận riêng; mọi yêu cầu RPC duyệt hiện tại của Codex vẫn giữ xác nhận thủ công trên Telegram trừ khi bị Hard Denylist tự động từ chối).",
+    "",
+    "🔒 <b>Giới hạn bảo mật:</b> Mọi chế độ đều giữ nguyên cơ chế sandbox và danh sách cấm cứng (hard-deny / PathPolicy) hiện có.",
+    "ℹ️ <b>Lưu ý thực thi:</b> Chính sách duyệt đã chạy ở runtime — các đường dẫn thuộc danh sách cấm cứng (<code>PathPolicy / Hard Denylist</code>) luôn bị từ chối tự động ở mọi chế độ. Tuy nhiên, mọi yêu cầu RPC duyệt hiện tại của Codex (lệnh shell, <code>fileChange</code>, <code>applyPatchApproval</code>, cấp quyền, MCP, nhập liệu) đều chưa có bằng chứng ủy quyền đầy đủ hoặc thuộc phạm vi vượt sandbox nên vẫn giữ xác nhận thủ công trên Telegram.",
+  ].join("\n");
+
+  const replyMarkup: InlineKeyboardMarkup = {
+    inline_keyboard: [
+      [
+        {
+          text: `${currentMode === "ask" ? "✓ " : ""}🛡️ Ask for approval`,
+          callback_data: `apr:s:ask:${sessionToken}`,
+        },
+      ],
+      [
+        {
+          text: `${currentMode === "auto" ? "✓ " : ""}⚡ Approve for me`,
+          callback_data: `apr:s:auto:${sessionToken}`,
+        },
+      ],
+      [
+        {
+          text: `${currentMode === "full" ? "✓ " : ""}⚠️ Full access`,
+          callback_data: `apr:s:full:${sessionToken}`,
+        },
+      ],
+      [MENU_BACK_BUTTON],
+    ],
+  };
+
+  return { textHtml, replyMarkup };
+}
+
+function renderApprovalFullConfirmView(params: {
+  userId: string;
+  confirmToken: string;
+  sessionToken: string;
+}): { textHtml: string; replyMarkup: InlineKeyboardMarkup } {
+  const { userId, confirmToken, sessionToken } = params;
+  const textHtml = [
+    "⚠️ <b>Xác nhận bật chế độ Full access</b>",
+    `Bạn đang yêu cầu chuyển chế độ duyệt của người dùng <code>${escapeTelegramHtml(userId)}</code> sang <b>Full access</b> (<code>full</code>).`,
+    "",
+    "🔒 <b>Giới hạn bảo mật:</b> Mọi chế độ vẫn giữ nguyên cơ chế sandbox và danh sách cấm cứng (hard-deny / PathPolicy) hiện có.",
+    "ℹ️ <b>Lưu ý thực thi:</b> Chính sách duyệt chỉ tự động cho phép các thao tác đã được xác thực đầy đủ và nằm trong giới hạn an toàn. Mọi yêu cầu RPC duyệt hiện tại của Codex vẫn yêu cầu xác nhận thủ công trên Telegram (trừ khi bị từ chối tự động bởi Hard Denylist).",
+    "",
+    "Hãy xác nhận rằng bạn muốn lưu chế độ <b>Full access</b> cho tài khoản này:",
+  ].join("\n");
+
+  return {
+    textHtml,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: "✅ Xác nhận Full access", callback_data: `apr:cf:${confirmToken}` },
+          { text: "❌ Hủy", callback_data: `apr:bk:${sessionToken}` },
+        ],
+      ],
+    },
+  };
+}
+
 export interface TelegramPollingStatus {
   state: "stopped" | "listening" | "error";
   lastPollAt: string | null;
@@ -215,11 +312,26 @@ export class TelegramBotService {
   private memoryLoader: MemoryLoader | null = null;
   private gatewayWatcher: GatewayHealthWatcher | null = null;
   private turnLogStore: TurnLogStore | null = null;
+  private approvalModeStore: ApprovalModeStore | null = null;
   private readonly memoryTurnLogs = new Map<number, TurnLogRecord>();
   private nextMemoryLogId = 1;
   private readonly pendingSkillByThread = new Map<
     string,
     { name: string; path: string; expiresAt: number }
+  >();
+  private readonly approvalMenuSessions = new Map<
+    string,
+    { userId: string; chatId: string; topicId: number | null; expiresAt: number }
+  >();
+  private readonly approvalFullConfirmations = new Map<
+    string,
+    {
+      userId: string;
+      chatId: string;
+      topicId: number | null;
+      sessionToken: string;
+      expiresAt: number;
+    }
   >();
   private readonly skillMenuCache = new Map<string, v2.SkillMetadata[]>();
   private readonly limitsSnapshotCache = new Map<
@@ -273,6 +385,10 @@ export class TelegramBotService {
 
   setTurnLogStore(store: TurnLogStore): void {
     this.turnLogStore = store;
+  }
+
+  setApprovalModeStore(store: ApprovalModeStore): void {
+    this.approvalModeStore = store;
   }
 
   private saveTurnLogRecord(input: {
@@ -372,6 +488,7 @@ export class TelegramBotService {
       { command: "remember", description: "Ghi nhớ nhanh vào notes.md" },
       { command: "limits", description: "Xem quota tài khoản AI Web" },
       { command: "model", description: "Đổi model AI cho luồng hiện tại" },
+      { command: "approval", description: "Chọn chế độ duyệt thao tác (ask/auto/full)" },
       { command: "new", description: "Bắt đầu cuộc hội thoại mới" },
       { command: "threads", description: "Danh sách các luồng/Topic" },
       { command: "stop", description: "Dừng lượt xử lý đang chạy" },
@@ -608,6 +725,7 @@ export class TelegramBotService {
       return;
     }
 
+    const userId = String(from!.id);
     const cbId = String(cb.id || "");
     const data = String(cb.data || "");
     const parts = data.split(":");
@@ -618,6 +736,21 @@ export class TelegramBotService {
 
     if (prefix === "ap" || prefix === "ui") {
       await this.approvalPresenter.handleCallback(botToken, cbId, prefix, action, token);
+      return;
+    }
+
+    if (prefix === "apr") {
+      const { chatId, topicId, messageId } = extractChatContext(msg as Record<string, unknown> | undefined);
+      await this.handleApprovalCallback({
+        botToken,
+        cbId,
+        chatId,
+        topicId,
+        messageId,
+        userId,
+        action,
+        rest,
+      });
       return;
     }
 
@@ -875,6 +1008,7 @@ export class TelegramBotService {
         chatId,
         topicId,
         messageId,
+        userId,
         commandName: action,
         settings,
       });
@@ -892,6 +1026,7 @@ export class TelegramBotService {
     }
 
     const chatId = String(chat!.id);
+    const userId = String(from!.id);
     const topicId =
       message.is_topic_message && Number.isInteger(message.message_thread_id)
         ? Number(message.message_thread_id)
@@ -937,6 +1072,7 @@ export class TelegramBotService {
         topicId,
         topicTitle,
         rawText,
+        userId,
       );
       if (handledCmd) return;
     }
@@ -1007,6 +1143,7 @@ export class TelegramBotService {
       chatId,
       topicId,
       topicTitle,
+      userId,
       isPrivateDm,
       promptText: promptParts.join("\n"),
       localImages,
@@ -1145,10 +1282,11 @@ export class TelegramBotService {
     chatId: string;
     topicId: number | null;
     messageId: number | null;
+    userId: string;
     commandName: string;
     settings: ReturnType<SettingsStore["getInternal"]>;
   }): Promise<void> {
-    const { botToken, cbId, chatId, topicId, messageId, commandName, settings } = params;
+    const { botToken, cbId, chatId, topicId, messageId, userId, commandName, settings } = params;
     const thread = this.threadStore.getOrCreate(chatId, topicId);
 
     if (commandName === "menu") {
@@ -1294,6 +1432,12 @@ export class TelegramBotService {
       return;
     }
 
+    if (commandName === "approval") {
+      await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
+      await this.handleApprovalCommand(botToken, chatId, topicId, userId, messageId);
+      return;
+    }
+
     await this.apiClient.answerCallbackQuery({
       botToken,
       callbackQueryId: cbId,
@@ -1323,6 +1467,7 @@ export class TelegramBotService {
     topicId: number | null,
     topicTitle: string,
     rawText: string,
+    userId: string,
   ): Promise<boolean> {
     const cmd = rawText.split(/\s+/)[0].split("@")[0].toLowerCase();
     const thread = this.threadStore.getOrCreate(chatId, topicId, topicTitle);
@@ -1410,6 +1555,11 @@ export class TelegramBotService {
 
     if (cmd === "/thinking") {
       await this.handleThinkingCommand(botToken, chatId, topicId, thread, settings);
+      return true;
+    }
+
+    if (cmd === "/approval") {
+      await this.handleApprovalCommand(botToken, chatId, topicId, userId);
       return true;
     }
 
@@ -1584,6 +1734,383 @@ export class TelegramBotService {
           [MENU_BACK_BUTTON],
         ],
       },
+    });
+  }
+
+  private pruneApprovalSessions(nowMs = Date.now()): void {
+    for (const [token, entry] of this.approvalMenuSessions.entries()) {
+      if (entry.expiresAt <= nowMs) {
+        this.approvalMenuSessions.delete(token);
+      }
+    }
+    for (const [token, entry] of this.approvalFullConfirmations.entries()) {
+      if (entry.expiresAt <= nowMs) {
+        this.approvalFullConfirmations.delete(token);
+      }
+    }
+  }
+
+  private clearApprovalFullConfirmationsForUser(userId: string): void {
+    for (const [token, entry] of this.approvalFullConfirmations.entries()) {
+      if (entry.userId === userId) {
+        this.approvalFullConfirmations.delete(token);
+      }
+    }
+  }
+
+  private createApprovalMenuSession(
+    userId: string,
+    chatId: string,
+    topicId: number | null,
+  ): string {
+    const nowMs = Date.now();
+    this.pruneApprovalSessions(nowMs);
+    for (const [existingToken, entry] of this.approvalMenuSessions.entries()) {
+      if (entry.userId === userId) {
+        this.approvalMenuSessions.delete(existingToken);
+      }
+    }
+    this.clearApprovalFullConfirmationsForUser(userId);
+
+    while (this.approvalMenuSessions.size >= APPROVAL_SESSION_MAX_ENTRIES) {
+      const oldest = this.approvalMenuSessions.keys().next().value;
+      if (oldest === undefined) break;
+      this.approvalMenuSessions.delete(oldest);
+    }
+
+    const sessionToken = crypto.randomBytes(6).toString("hex");
+    this.approvalMenuSessions.set(sessionToken, {
+      userId,
+      chatId,
+      topicId,
+      expiresAt: nowMs + APPROVAL_MENU_TTL_MS,
+    });
+    return sessionToken;
+  }
+
+  private createApprovalFullConfirmation(
+    userId: string,
+    chatId: string,
+    topicId: number | null,
+    sessionToken: string,
+  ): string {
+    const nowMs = Date.now();
+    this.pruneApprovalSessions(nowMs);
+    this.clearApprovalFullConfirmationsForUser(userId);
+
+    while (this.approvalFullConfirmations.size >= APPROVAL_SESSION_MAX_ENTRIES) {
+      const oldest = this.approvalFullConfirmations.keys().next().value;
+      if (oldest === undefined) break;
+      this.approvalFullConfirmations.delete(oldest);
+    }
+
+    const confirmToken = crypto.randomBytes(6).toString("hex");
+    this.approvalFullConfirmations.set(confirmToken, {
+      userId,
+      chatId,
+      topicId,
+      sessionToken,
+      expiresAt: nowMs + APPROVAL_FULL_CONFIRM_TTL_MS,
+    });
+    return confirmToken;
+  }
+
+  private async handleApprovalCommand(
+    botToken: string,
+    chatId: string,
+    topicId: number | null,
+    userId: string,
+    editMessageId: number | null = null,
+  ): Promise<void> {
+    if (!this.approvalModeStore) {
+      await this.deliverMenuView({
+        botToken,
+        chatId,
+        topicId,
+        editMessageId,
+        textHtml: "⚠️ ApprovalModeStore chưa được gắn vào bot service.",
+      });
+      return;
+    }
+
+    const scopeKey = buildApprovalUserScopeKey(userId);
+    const currentMode = this.approvalModeStore.getMode(scopeKey);
+    const sessionToken = this.createApprovalMenuSession(userId, chatId, topicId);
+    const view = renderApprovalModeView({ userId, currentMode, sessionToken });
+
+    await this.deliverMenuView({
+      botToken,
+      chatId,
+      topicId,
+      editMessageId,
+      textHtml: view.textHtml,
+      replyMarkup: view.replyMarkup,
+    });
+  }
+
+  private async handleApprovalCallback(params: {
+    botToken: string;
+    cbId: string;
+    chatId: string;
+    topicId: number | null;
+    messageId: number | null;
+    userId: string;
+    action: string;
+    rest: string[];
+  }): Promise<void> {
+    const { botToken, cbId, chatId, topicId, messageId, userId, action, rest } = params;
+    if (!this.approvalModeStore) {
+      await this.apiClient.answerCallbackQuery({
+        botToken,
+        callbackQueryId: cbId,
+        text: "ApprovalModeStore chưa được gắn.",
+        showAlert: true,
+      });
+      return;
+    }
+
+    const nowMs = Date.now();
+    const threadKey = buildThreadKey(chatId, topicId);
+
+    if (action === "s") {
+      const modeArg = rest[0] || "";
+      const sessionToken = rest.slice(1).join(":");
+      const session = sessionToken ? this.approvalMenuSessions.get(sessionToken) : undefined;
+      if (
+        !session ||
+        session.expiresAt <= nowMs ||
+        session.chatId !== chatId ||
+        session.topicId !== topicId
+      ) {
+        if (session && session.expiresAt <= nowMs) {
+          this.approvalMenuSessions.delete(sessionToken);
+        }
+        await this.apiClient.answerCallbackQuery({
+          botToken,
+          callbackQueryId: cbId,
+          text: "Phiên chọn chế độ duyệt đã hết hạn hoặc không còn hợp lệ. Hãy gõ /approval lại.",
+          showAlert: true,
+        });
+        return;
+      }
+
+      if (session.userId !== userId) {
+        await this.apiClient.answerCallbackQuery({
+          botToken,
+          callbackQueryId: cbId,
+          text: "Bạn không có quyền thao tác trên phiên chọn này.",
+          showAlert: true,
+        });
+        return;
+      }
+
+      if (!isApprovalMode(modeArg)) {
+        await this.apiClient.answerCallbackQuery({
+          botToken,
+          callbackQueryId: cbId,
+          text: "Chế độ duyệt không hợp lệ.",
+          showAlert: true,
+        });
+        return;
+      }
+
+      if (modeArg === "full") {
+        const nextSessionToken = this.createApprovalMenuSession(userId, chatId, topicId);
+        const confirmToken = this.createApprovalFullConfirmation(
+          userId,
+          chatId,
+          topicId,
+          nextSessionToken,
+        );
+        const confirmView = renderApprovalFullConfirmView({
+          userId,
+          confirmToken,
+          sessionToken: nextSessionToken,
+        });
+        await this.apiClient.answerCallbackQuery({
+          botToken,
+          callbackQueryId: cbId,
+          text: "Vui lòng xác nhận bật chế độ Full access.",
+        });
+        await this.deliverMenuView({
+          botToken,
+          chatId,
+          topicId,
+          editMessageId: messageId,
+          textHtml: confirmView.textHtml,
+          replyMarkup: confirmView.replyMarkup,
+        });
+        return;
+      }
+
+      const scopeKey = buildApprovalUserScopeKey(userId);
+      const savedMode = this.approvalModeStore.setMode(modeArg, scopeKey);
+      const label = formatApprovalModeLabel(savedMode);
+      this.auditStore.log({
+        kind: "approval_mode.changed",
+        threadKey,
+        actor: `telegram-user:${userId}`,
+        summary: `Đặt chế độ duyệt sang ${label} (${savedMode})`,
+      });
+      const nextSessionToken = this.createApprovalMenuSession(userId, chatId, topicId);
+      const view = renderApprovalModeView({
+        userId,
+        currentMode: savedMode,
+        sessionToken: nextSessionToken,
+      });
+      await this.apiClient.answerCallbackQuery({
+        botToken,
+        callbackQueryId: cbId,
+        text: `Đã đặt chế độ duyệt: ${label}`,
+      });
+      await this.deliverMenuView({
+        botToken,
+        chatId,
+        topicId,
+        editMessageId: messageId,
+        textHtml: view.textHtml,
+        replyMarkup: view.replyMarkup,
+      });
+      return;
+    }
+
+    if (action === "cf") {
+      const confirmToken = rest.join(":");
+      const pending = confirmToken ? this.approvalFullConfirmations.get(confirmToken) : undefined;
+      if (
+        !pending ||
+        pending.expiresAt <= nowMs ||
+        pending.chatId !== chatId ||
+        pending.topicId !== topicId
+      ) {
+        if (pending && pending.expiresAt <= nowMs) {
+          this.approvalFullConfirmations.delete(confirmToken);
+        }
+        await this.apiClient.answerCallbackQuery({
+          botToken,
+          callbackQueryId: cbId,
+          text: "Yêu cầu xác nhận Full access đã hết hạn hoặc đã được sử dụng. Hãy gõ /approval lại.",
+          showAlert: true,
+        });
+        return;
+      }
+
+      if (pending.userId !== userId) {
+        await this.apiClient.answerCallbackQuery({
+          botToken,
+          callbackQueryId: cbId,
+          text: "Chỉ người dùng đã yêu cầu mới có thể xác nhận Full access.",
+          showAlert: true,
+        });
+        return;
+      }
+
+      this.approvalFullConfirmations.delete(confirmToken);
+      const session = this.approvalMenuSessions.get(pending.sessionToken);
+      if (
+        !session ||
+        session.expiresAt <= nowMs ||
+        session.userId !== userId ||
+        session.chatId !== chatId ||
+        session.topicId !== topicId
+      ) {
+        await this.apiClient.answerCallbackQuery({
+          botToken,
+          callbackQueryId: cbId,
+          text: "Phiên chọn chế độ duyệt đã hết hạn. Hãy gõ /approval lại.",
+          showAlert: true,
+        });
+        return;
+      }
+
+      const scopeKey = buildApprovalUserScopeKey(userId);
+      const savedMode = this.approvalModeStore.setMode("full", scopeKey);
+      this.auditStore.log({
+        kind: "approval_mode.changed",
+        threadKey,
+        actor: `telegram-user:${userId}`,
+        summary: "Xác nhận đặt chế độ duyệt sang Full access (full)",
+      });
+      const nextSessionToken = this.createApprovalMenuSession(userId, chatId, topicId);
+      const view = renderApprovalModeView({
+        userId,
+        currentMode: savedMode,
+        sessionToken: nextSessionToken,
+      });
+      await this.apiClient.answerCallbackQuery({
+        botToken,
+        callbackQueryId: cbId,
+        text: "Đã xác nhận bật chế độ duyệt: Full access",
+      });
+      await this.deliverMenuView({
+        botToken,
+        chatId,
+        topicId,
+        editMessageId: messageId,
+        textHtml: view.textHtml,
+        replyMarkup: view.replyMarkup,
+      });
+      return;
+    }
+
+    if (action === "bk") {
+      const sessionToken = rest.join(":");
+      const session = sessionToken ? this.approvalMenuSessions.get(sessionToken) : undefined;
+      if (
+        !session ||
+        session.expiresAt <= nowMs ||
+        session.chatId !== chatId ||
+        session.topicId !== topicId
+      ) {
+        if (session && session.expiresAt <= nowMs) {
+          this.approvalMenuSessions.delete(sessionToken);
+        }
+        await this.apiClient.answerCallbackQuery({
+          botToken,
+          callbackQueryId: cbId,
+          text: "Phiên chọn chế độ duyệt đã hết hạn. Hãy gõ /approval lại.",
+          showAlert: true,
+        });
+        return;
+      }
+
+      if (session.userId !== userId) {
+        await this.apiClient.answerCallbackQuery({
+          botToken,
+          callbackQueryId: cbId,
+          text: "Bạn không có quyền thao tác trên phiên chọn này.",
+          showAlert: true,
+        });
+        return;
+      }
+
+      const nextSessionToken = this.createApprovalMenuSession(userId, chatId, topicId);
+      const currentMode = this.approvalModeStore.getMode(buildApprovalUserScopeKey(userId));
+      const view = renderApprovalModeView({
+        userId,
+        currentMode,
+        sessionToken: nextSessionToken,
+      });
+      await this.apiClient.answerCallbackQuery({
+        botToken,
+        callbackQueryId: cbId,
+        text: "Đã hủy chuyển sang Full access.",
+      });
+      await this.deliverMenuView({
+        botToken,
+        chatId,
+        topicId,
+        editMessageId: messageId,
+        textHtml: view.textHtml,
+        replyMarkup: view.replyMarkup,
+      });
+      return;
+    }
+
+    await this.apiClient.answerCallbackQuery({
+      botToken,
+      callbackQueryId: cbId,
+      text: "Thao tác chế độ duyệt không hợp lệ.",
     });
   }
 
@@ -1981,6 +2508,7 @@ export class TelegramBotService {
     chatId: string;
     topicId: number | null;
     topicTitle: string;
+    userId: string;
     isPrivateDm: boolean;
     promptText: string;
     localImages: string[];
@@ -2222,6 +2750,7 @@ export class TelegramBotService {
         chatId: params.chatId,
         topicId: params.topicId,
         topicTitle: params.topicTitle,
+        userId: params.userId,
         promptText: params.promptText,
         localImages: params.localImages,
         skills: params.skills,

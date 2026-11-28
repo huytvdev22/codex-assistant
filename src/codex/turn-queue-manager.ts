@@ -57,16 +57,23 @@ export interface EnqueueTurnInput {
   chatId: string;
   topicId: number | null;
   topicTitle?: string;
+  userId?: string;
   promptText: string;
   localImages?: string[];
   skills?: TurnSkillInput[];
   onProgress?: (event: TurnProgressEvent) => void | Promise<void>;
 }
 
+export interface ServerRequestContext {
+  exactTurnMatched: boolean;
+  userId: string | null;
+}
+
 interface ActiveTurnState {
   threadKey: string;
   codexThreadId: string;
   turnId: string;
+  userId: string | null;
   model: string;
   reasoningEffort: string;
   provider: string;
@@ -112,7 +119,11 @@ export class TurnQueueManager {
     { codexKey: string; startedAt: number }
   >();
   private serverRequestHandler:
-    | ((req: IncomingServerRequest, thread: ThreadRecord | null) => void | Promise<void>)
+    | ((
+        req: IncomingServerRequest,
+        thread: ThreadRecord | null,
+        context: ServerRequestContext,
+      ) => void | Promise<void>)
     | null = null;
 
   constructor(
@@ -148,7 +159,11 @@ export class TurnQueueManager {
   }
 
   setServerRequestHandler(
-    handler: (req: IncomingServerRequest, thread: ThreadRecord | null) => void | Promise<void>,
+    handler: (
+      req: IncomingServerRequest,
+      thread: ThreadRecord | null,
+      context: ServerRequestContext,
+    ) => void | Promise<void>,
   ): void {
     this.serverRequestHandler = handler;
   }
@@ -409,11 +424,17 @@ export class TurnQueueManager {
       sandboxPolicy: buildAssistantSandboxPolicy(this.paths.workspaceDir),
     });
 
+    const normalizedUserId =
+      typeof input.userId === "string" && input.userId.trim().length > 0
+        ? input.userId.trim()
+        : null;
+
     return await new Promise<TurnExecutionResult>((resolve) => {
       const state: ActiveTurnState = {
         threadKey: thread.threadKey,
         codexThreadId: codexThreadId!,
         turnId,
+        userId: normalizedUserId,
         model,
         reasoningEffort: effectiveEffort,
         provider,
@@ -748,8 +769,16 @@ export class TurnQueueManager {
     const threadKey = threadId ? this.codexThreadToKey.get(threadId) : undefined;
     const thread = threadKey ? this.threadStore.getByKey(threadKey) : null;
 
-    let active =
+    // Chỉ xác định phạm vi userId bằng tương quan chính xác threadId + turnId đang chạy;
+    // không bao giờ fallback theo threadId đơn lẻ cho tự động duyệt.
+    const exactActive =
       threadId && turnId ? this.activeByCodexKey.get(`${threadId}:${turnId}`) : undefined;
+    const context: ServerRequestContext = {
+      exactTurnMatched: Boolean(exactActive),
+      userId: exactActive?.userId ?? null,
+    };
+
+    let active = exactActive;
     if (!active && threadId) {
       for (const candidate of this.activeByCodexKey.values()) {
         if (candidate.codexThreadId === threadId) {
@@ -772,7 +801,7 @@ export class TurnQueueManager {
       return;
     }
 
-    Promise.resolve(this.serverRequestHandler(req, thread)).catch((err) => {
+    Promise.resolve(this.serverRequestHandler(req, thread, context)).catch((err) => {
       this.client.respondErrorToServerRequest(
         req.id,
         err instanceof Error ? err.message : String(err),
