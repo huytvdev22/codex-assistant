@@ -24,7 +24,7 @@ export function escapeTelegramHtml(text: string): string {
     .replace(/>/g, "&gt;");
 }
 
-function sanitizeToken(rawMessage: string, botToken: string): string {
+export function sanitizeToken(rawMessage: string, botToken: string): string {
   const clean = String(botToken || "").trim();
   if (!clean) return rawMessage;
   return String(rawMessage || "").split(clean).join("***");

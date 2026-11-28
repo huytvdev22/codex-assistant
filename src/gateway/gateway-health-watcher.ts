@@ -1,12 +1,25 @@
 import type { SettingsStore } from "../config/settings-store.js";
 import type { AuditStore } from "../db/audit-store.js";
 
+export interface GatewayLimitCredits {
+  hasCredits?: boolean;
+  unlimited?: boolean;
+  balance?: string | number | null;
+  remaining?: string | number | null;
+  unit?: string | null;
+}
+
 export interface GatewayLimitWindow {
+  id?: string;
   usedPercent?: number;
   remainingPercent?: number;
   percentUsed?: number | null;
   label?: string;
-  resetText?: string;
+  usedText?: string | null;
+  remainingText?: string | null;
+  resetAt?: string | number | null;
+  resetText?: string | null;
+  severity?: string | null;
 }
 
 export interface GatewayLimitEntry {
@@ -18,8 +31,64 @@ export interface GatewayLimitEntry {
   support?: string;
   planName?: string | null;
   rawSummary?: string | null;
+  credits?: GatewayLimitCredits | string | number | null;
   maxUsedPercent: number;
   windows: GatewayLimitWindow[];
+}
+
+function isFinitePercent(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100;
+}
+
+function resolveRawUsedPercent(raw: {
+  usedPercent?: number | null;
+  percentUsed?: number | null;
+  remainingPercent?: number | null;
+  percentRemaining?: number | null;
+}): number | null {
+  if (isFinitePercent(raw.usedPercent)) return raw.usedPercent;
+  if (isFinitePercent(raw.percentUsed)) return raw.percentUsed;
+  const remaining = isFinitePercent(raw.remainingPercent)
+    ? raw.remainingPercent
+    : isFinitePercent(raw.percentRemaining)
+      ? raw.percentRemaining
+      : null;
+  if (remaining !== null) return 100 - remaining;
+  return null;
+}
+
+function normalizeLimitWindow(raw: {
+  id?: string;
+  usedPercent?: number | null;
+  remainingPercent?: number | null;
+  percentRemaining?: number | null;
+  percentUsed?: number | null;
+  label?: string;
+  usedText?: string | null;
+  remainingText?: string | null;
+  resetAt?: string | number | null;
+  resetText?: string | null;
+  severity?: string | null;
+}): GatewayLimitWindow {
+  const resolvedUsed = resolveRawUsedPercent(raw);
+  const remaining = isFinitePercent(raw.remainingPercent)
+    ? raw.remainingPercent
+    : isFinitePercent(raw.percentRemaining)
+      ? raw.percentRemaining
+      : undefined;
+
+  return {
+    ...(typeof raw.id === "string" ? { id: raw.id } : {}),
+    ...(raw.label !== undefined ? { label: raw.label } : {}),
+    percentUsed: resolvedUsed,
+    ...(resolvedUsed !== null ? { usedPercent: resolvedUsed } : {}),
+    ...(remaining !== undefined ? { remainingPercent: remaining } : {}),
+    ...(raw.usedText !== undefined ? { usedText: raw.usedText } : {}),
+    ...(raw.remainingText !== undefined ? { remainingText: raw.remainingText } : {}),
+    ...(raw.resetAt !== undefined ? { resetAt: raw.resetAt } : {}),
+    ...(raw.resetText !== undefined ? { resetText: raw.resetText } : {}),
+    ...(raw.severity !== undefined ? { severity: raw.severity } : {}),
+  };
 }
 
 export interface GatewayLimitsResult {
@@ -98,6 +167,19 @@ export class GatewayHealthWatcher {
       if (!limitsRes.ok) {
         return { ok: false, entries: [], error: `HTTP ${limitsRes.status}` };
       }
+      type RawLimitWindow = {
+        id?: string;
+        usedPercent?: number | null;
+        remainingPercent?: number | null;
+        percentRemaining?: number | null;
+        percentUsed?: number | null;
+        label?: string;
+        usedText?: string | null;
+        remainingText?: string | null;
+        resetAt?: string | number | null;
+        resetText?: string | null;
+        severity?: string | null;
+      };
       type RawLimitItem = {
         providerId?: string;
         profileId?: string;
@@ -107,8 +189,9 @@ export class GatewayHealthWatcher {
         support?: string;
         planName?: string | null;
         rawSummary?: string | null;
-        windows?: Array<{ usedPercent?: number; remainingPercent?: number; label?: string }>;
-        buckets?: Array<{ percentUsed?: number | null; label?: string; resetText?: string }>;
+        credits?: GatewayLimitCredits | string | number | null;
+        windows?: RawLimitWindow[];
+        buckets?: RawLimitWindow[];
       };
       const limitsData = (await limitsRes.json()) as {
         data?: RawLimitItem[];
@@ -124,25 +207,25 @@ export class GatewayHealthWatcher {
         const profileId = String(entry.profileId || "default");
         const profileName = String(entry.profileName || profileId);
         const status = String(entry.status || "");
-        const windows: GatewayLimitWindow[] = Array.isArray(entry.buckets)
-          ? entry.buckets.map((b) => ({
-              label: b.label,
-              percentUsed: b.percentUsed ?? null,
-              usedPercent: typeof b.percentUsed === "number" ? b.percentUsed : undefined,
-              resetText: b.resetText,
-            }))
+        const rawWindows = Array.isArray(entry.buckets)
+          ? entry.buckets
           : Array.isArray(entry.windows)
             ? entry.windows
             : [];
-        const maxUsedPercent = Math.max(
-          0,
-          ...windows.map((w) => {
-            if (typeof w.usedPercent === "number") return w.usedPercent;
-            if (typeof w.percentUsed === "number") return w.percentUsed;
-            if (typeof w.remainingPercent === "number") return 100 - w.remainingPercent;
-            return 0;
-          }),
-        );
+        const windows: GatewayLimitWindow[] = rawWindows.map((w) => normalizeLimitWindow(w));
+        const maxUsedPercent =
+          entry.support === "unsupported"
+            ? 0
+            : Math.max(
+                0,
+                ...windows.map((w) =>
+                  w.id?.toLowerCase() === "credits" || w.label?.trim().toLowerCase() === "credits"
+                    ? 0
+                    : typeof w.usedPercent === "number"
+                      ? w.usedPercent
+                      : 0,
+                ),
+              );
         return {
           providerId,
           profileId,
@@ -152,6 +235,7 @@ export class GatewayHealthWatcher {
           ...(typeof entry.support === "string" ? { support: entry.support } : {}),
           ...(entry.planName !== undefined ? { planName: entry.planName } : {}),
           ...(entry.rawSummary !== undefined ? { rawSummary: entry.rawSummary } : {}),
+          ...(entry.credits !== undefined ? { credits: entry.credits } : {}),
           maxUsedPercent,
           windows,
         };

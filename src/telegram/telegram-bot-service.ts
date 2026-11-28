@@ -16,7 +16,8 @@ import type { GatewayHealthWatcher } from "../gateway/gateway-health-watcher.js"
 import type { MemoryLoader } from "../memory/memory-loader.js";
 import type { ApprovalPresenter } from "./approval-presenter.js";
 import type { InboxDownloader } from "./inbox-downloader.js";
-import { escapeTelegramHtml, type TelegramApiClient } from "./telegram-api-client.js";
+import { formatLimitsHtml } from "./limits-formatter.js";
+import { escapeTelegramHtml, sanitizeToken, type TelegramApiClient } from "./telegram-api-client.js";
 import {
   buildTurnReplyMarkup,
   formatLiveProgressHtml,
@@ -436,20 +437,35 @@ export class TelegramBotService {
     }
   }
 
-  async sendSystemAlert(title: string, bodyText: string): Promise<void> {
+  async sendSystemAlert(title: string, bodyText: string): Promise<boolean> {
     const settings = this.settingsStore.getInternal();
     const { botToken, allowedChatId } = settings.telegram;
     const primaryChatId = allowedChatId
       .split(",")
       .map((s) => s.trim())
       .find(Boolean);
-    if (!botToken || !primaryChatId) return;
+    if (!botToken || !primaryChatId) return false;
 
-    await this.apiClient.sendMessage({
-      botToken,
-      chatId: primaryChatId,
-      textHtml: `🔔 <b>${escapeTelegramHtml(title)}</b>\n${escapeTelegramHtml(bodyText)}`,
-    });
+    try {
+      const res = await this.apiClient.sendMessage({
+        botToken,
+        chatId: primaryChatId,
+        textHtml: `🔔 <b>${escapeTelegramHtml(title)}</b>\n${escapeTelegramHtml(bodyText)}`,
+      });
+      if (!res.ok) {
+        this.logger.warn(
+          `[TelegramBotService] Không thể gửi thông báo hệ thống: ${sanitizeToken(res.error || "Telegram API trả về lỗi", botToken)}`,
+        );
+        return false;
+      }
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.logger.warn(
+        `[TelegramBotService] Lỗi khi gửi thông báo hệ thống: ${sanitizeToken(msg, botToken)}`,
+      );
+      return false;
+    }
   }
 
   private async runPollLoop(myToken: number): Promise<void> {
@@ -1800,31 +1816,14 @@ export class TelegramBotService {
       return;
     }
 
-    const supportedEntries = result.entries.filter((e) => e.support !== "unsupported");
-    const displayEntries = supportedEntries.length > 0 ? supportedEntries : result.entries;
-
-    const lines = ["📈 <b>Quota tài khoản AI Web</b>"];
-    for (const entry of displayEntries) {
-      const pct = Math.round(entry.maxUsedPercent);
-      const isStatusIssue =
-        entry.status === "signed_out" || entry.status === "challenge" || entry.status === "error";
-      const warnMark = isStatusIssue || pct >= warnThreshold ? " ⚠️" : "";
-      const activeBadge = entry.isActive ? " 🟢" : "";
-      const planBadge = entry.planName ? ` · <i>${escapeTelegramHtml(entry.planName)}</i>` : "";
-      const detail = entry.rawSummary
-        ? escapeTelegramHtml(entry.rawSummary)
-        : `<code>${escapeTelegramHtml(entry.status || "unknown")}</code> · đã dùng <b>${pct}%</b>`;
-      lines.push(
-        `• <b>${escapeTelegramHtml(entry.providerId)}</b> (${escapeTelegramHtml(entry.profileName)}${planBadge})${activeBadge}${warnMark}\n  ${detail}`,
-      );
-    }
+    const textHtml = formatLimitsHtml(result.entries, warnThreshold);
 
     await this.deliverMenuView({
       botToken,
       chatId,
       topicId,
       editMessageId,
-      textHtml: lines.join("\n"),
+      textHtml,
       replyMarkup: {
         inline_keyboard: [
           [

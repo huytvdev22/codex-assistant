@@ -17,11 +17,24 @@ import { MemoryLoader } from "./memory/memory-loader.js";
 import { PathPolicy } from "./security/path-policy.js";
 import { ApprovalPresenter } from "./telegram/approval-presenter.js";
 import { InboxDownloader } from "./telegram/inbox-downloader.js";
-import { TelegramApiClient } from "./telegram/telegram-api-client.js";
+import { sanitizeToken, TelegramApiClient } from "./telegram/telegram-api-client.js";
 import { TelegramBotService } from "./telegram/telegram-bot-service.js";
 import { AdminServer } from "./web/admin-server.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function formatStartupTime(now = new Date()): string {
+  return new Intl.DateTimeFormat("vi-VN", {
+    timeZone: "Asia/Ho_Chi_Minh",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).format(now);
+}
 
 export class AssistantDaemon {
   public readonly paths: AssistantPaths;
@@ -140,7 +153,9 @@ export class AssistantDaemon {
     this.gatewayWatcher = new GatewayHealthWatcher(
       this.settingsStore,
       this.auditStore,
-      (title, body) => this.telegramBot.sendSystemAlert(title, body),
+      async (title, body) => {
+        await this.telegramBot.sendSystemAlert(title, body);
+      },
     );
 
     this.telegramBot.setMemoryLoader(this.memoryLoader);
@@ -152,7 +167,7 @@ export class AssistantDaemon {
     this.approvalStore.expireAllPending("Daemon khởi động lại");
     await this.adminServer.start();
     this.homeSync.sync(this.settingsStore.getInternal());
-    this.telegramBot.start();
+    const telegramStarted = this.telegramBot.start();
     this.gatewayWatcher.start();
 
     fs.mkdirSync(this.paths.dataDir, { recursive: true, mode: 0o700 });
@@ -164,6 +179,34 @@ export class AssistantDaemon {
       summary: `Daemon khởi chạy tại ${this.adminServer.getPublicUrl()}`,
     });
     console.log(`[codex-assistant] Đang chạy! Web UI: ${this.adminServer.getPublicUrl()}`);
+
+    if (telegramStarted) {
+      await this.sendStartupNotification();
+    }
+  }
+
+  private async sendStartupNotification(): Promise<void> {
+    const status = this.telegramBot.getStatus();
+    const telegramStatusLabel =
+      status.state === "listening" ? "Đang lắng nghe" : status.state;
+    const body = [
+      `Thời gian: ${formatStartupTime()} (Asia/Ho_Chi_Minh)`,
+      `PID: ${process.pid}`,
+      `Telegram: ${telegramStatusLabel}`,
+    ].join("\n");
+
+    try {
+      const sent = await this.telegramBot.sendSystemAlert("CodexAssistant đã khởi động", body);
+      if (!sent) {
+        console.warn("[codex-assistant] Không thể gửi thông báo khởi động qua Telegram.");
+      }
+    } catch (error) {
+      const botToken = this.settingsStore.getInternal().telegram.botToken;
+      const msg = error instanceof Error ? error.message : String(error);
+      console.warn(
+        `[codex-assistant] Lỗi gửi thông báo khởi động Telegram: ${sanitizeToken(msg, botToken)}`,
+      );
+    }
   }
 
   async stop(): Promise<void> {
