@@ -1,9 +1,15 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from "node:child_process";
+import dns from "node:dns";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
+
+// Trên mạng IPv4-only có độ trễ >250ms tới Telegram, autoSelectFamily mặc định (250ms) gây ETIMEDOUT giả.
+dns.setDefaultResultOrder("ipv4first");
+net.setDefaultAutoSelectFamilyAttemptTimeout(5000);
 import { CodexHomeSynchronizer } from "./config/codex-home-sync.js";
 import { resolveAssistantPaths } from "./config/paths.js";
 import { SettingsStore } from "./config/settings-store.js";

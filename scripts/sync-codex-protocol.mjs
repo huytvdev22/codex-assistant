@@ -12,6 +12,7 @@ fs.mkdirSync(outDir, { recursive: true });
 
 execFileSync("codex", ["app-server", "generate-ts", "--out", outDir], {
   stdio: "inherit",
+  shell: process.platform === "win32",
 });
 
 function patchImportsForNodeNext(dir) {
