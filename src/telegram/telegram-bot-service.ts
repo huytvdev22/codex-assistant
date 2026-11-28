@@ -1132,6 +1132,7 @@ export class TelegramBotService {
 
     if (commandName === "new") {
       this.threadStore.resetSession(thread.threadKey);
+      const newSessionHtml = this.buildNewSessionHtml(thread, settings);
       await this.apiClient.answerCallbackQuery({
         botToken,
         callbackQueryId: cbId,
@@ -1142,7 +1143,7 @@ export class TelegramBotService {
         chatId,
         topicId,
         editMessageId: messageId,
-        textHtml: "🆕 Đã tạo phiên hội thoại mới cho luồng này.",
+        textHtml: newSessionHtml,
         replyMarkup: { inline_keyboard: [[MENU_BACK_BUTTON]] },
       });
       return;
@@ -1283,7 +1284,7 @@ export class TelegramBotService {
         botToken,
         chatId,
         topicId,
-        textHtml: "🆕 Đã tạo phiên hội thoại mới cho luồng này.",
+        textHtml: this.buildNewSessionHtml(thread, settings),
       });
       return true;
     }
@@ -1347,6 +1348,20 @@ export class TelegramBotService {
     }
 
     return false;
+  }
+
+  private buildNewSessionHtml(
+    thread: ReturnType<ThreadStore["getOrCreate"]>,
+    settings: ReturnType<SettingsStore["getInternal"]>,
+  ): string {
+    const currentModel = thread.modelOverride || this.homeSync.resolveEffectiveModel(settings);
+    const currentEffort = thread.reasoningEffort ?? settings.gateway.reasoningEffort;
+    const effortSuffix = thread.reasoningEffort ? "riêng cho luồng" : "mặc định hệ thống";
+    return [
+      "🆕 Đã tạo phiên hội thoại mới cho luồng này.",
+      `• Model: <code>${escapeTelegramHtml(currentModel)}</code>`,
+      `• Thinking: <code>${escapeTelegramHtml(currentEffort)}</code> (${effortSuffix})`,
+    ].join("\n");
   }
 
   private async handleStatusCommand(
