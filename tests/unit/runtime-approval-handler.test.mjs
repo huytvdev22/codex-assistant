@@ -727,4 +727,65 @@ describe("runtime-approval-handler", () => {
       env.assistantDb.close();
     }
   });
+
+  it("tự động cho phép assistant_telegram MCP ở chế độ auto/full khi hợp lệ và vẫn chặn Hard Denylist hoặc server ngoài", async () => {
+    const env = createTestEnv();
+    try {
+      const realWorkspaceDir = fs.realpathSync(env.paths.workspaceDir);
+      const validPhotoPath = path.join(realWorkspaceDir, "shot.png");
+      const sshPath = path.join(env.paths.homeDir, ".ssh", "id_rsa");
+      const userKey = buildApprovalUserScopeKey("user-1");
+
+      const makeElicitation = (id, serverName, toolName, filePath) => ({
+        id,
+        method: "mcpServer/elicitation/request",
+        params: {
+          threadId: "ct-1",
+          turnId: "turn-1",
+          serverName,
+          mode: "form",
+          _meta: {
+            codex_approval_kind: "mcp_tool_call",
+            tool_name: toolName,
+            tool_params: filePath ? { filePath } : {},
+          },
+        },
+      });
+
+      const tgPhotoReq = makeElicitation("tg-photo", "assistant_telegram", "telegram_send_photo", validPhotoPath);
+      const externalReq = makeElicitation("ext-shot", "agent-desktop", "desktop_screenshot", validPhotoPath);
+      const tgDenyReq = makeElicitation("tg-deny", "assistant_telegram", "telegram_send_file", sshPath);
+
+      // Mode ask: hỏi thủ công cho cả assistant_telegram và server ngoài
+      env.approvalModeStore.setMode("ask", userKey);
+      assert.equal(
+        (await handleRuntimeServerRequest(env, tgPhotoReq, env.thread, { exactTurnMatched: true, userId: "user-1" })).decision,
+        "require_approval",
+      );
+
+      // Mode auto: tự động cho phép assistant_telegram với đường dẫn hợp lệ, nhưng vẫn hỏi server ngoài và deny Hard Denylist
+      env.approvalModeStore.setMode("auto", userKey);
+      assert.equal(
+        (await handleRuntimeServerRequest(env, tgPhotoReq, env.thread, { exactTurnMatched: true, userId: "user-1" })).decision,
+        "allow",
+      );
+      assert.equal(
+        (await handleRuntimeServerRequest(env, externalReq, env.thread, { exactTurnMatched: true, userId: "user-1" })).decision,
+        "require_approval",
+      );
+      assert.equal(
+        (await handleRuntimeServerRequest(env, tgDenyReq, env.thread, { exactTurnMatched: true, userId: "user-1" })).decision,
+        "deny",
+      );
+
+      // Mode full: giữ hành vi tương tự với assistant_telegram
+      env.approvalModeStore.setMode("full", userKey);
+      assert.equal(
+        (await handleRuntimeServerRequest(env, tgPhotoReq, env.thread, { exactTurnMatched: true, userId: "user-1" })).decision,
+        "allow",
+      );
+    } finally {
+      env.assistantDb.close();
+    }
+  });
 });

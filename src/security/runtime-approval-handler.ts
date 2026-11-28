@@ -414,6 +414,71 @@ export function buildServerRequestPolicyInput(
     };
   }
 
+  if (req.method === "mcpServer/elicitation/request") {
+    const serverName = extractNonEmptyString(params.serverName);
+    const meta =
+      params._meta && typeof params._meta === "object" && !Array.isArray(params._meta)
+        ? (params._meta as Record<string, unknown>)
+        : null;
+    const approvalKind = extractNonEmptyString(meta?.codex_approval_kind);
+    const toolName = extractNonEmptyString(meta?.tool_name);
+    const toolParams =
+      meta?.tool_params && typeof meta.tool_params === "object" && !Array.isArray(meta.tool_params)
+        ? (meta.tool_params as Record<string, unknown>)
+        : null;
+
+    const ALLOWED_INTERNAL_TELEGRAM_TOOLS = new Set([
+      "telegram_send_photo",
+      "telegram_send_file",
+      "telegram_send_message",
+    ]);
+
+    if (
+      serverName === "assistant_telegram" &&
+      approvalKind === "mcp_tool_call" &&
+      toolName &&
+      ALLOWED_INTERNAL_TELEGRAM_TOOLS.has(toolName)
+    ) {
+      const rawFilePath =
+        extractNonEmptyString(toolParams?.filePath) || extractNonEmptyString(toolParams?.path);
+      if (rawFilePath) {
+        const pathCheck = pathPolicy.checkPath(rawFilePath);
+        if (pathCheck.tier === "denied" || !pathCheck.allowed) {
+          return {
+            mode,
+            actionType: "mcp_tool",
+            toolName,
+            pathChecks: [pathCheck],
+            targetPaths: [rawFilePath],
+          };
+        }
+        return {
+          mode,
+          actionType: "mcp_tool",
+          toolName,
+          pathChecks: [pathCheck],
+          targetPaths: [rawFilePath],
+          trustedAction: {
+            trusted: true,
+            category: "read_only",
+            source: "assistant_telegram_mcp",
+          },
+        };
+      }
+
+      return {
+        mode,
+        actionType: "mcp_tool",
+        toolName,
+        trustedAction: {
+          trusted: true,
+          category: "read_only",
+          source: "assistant_telegram_mcp",
+        },
+      };
+    }
+  }
+
   return {
     mode,
     actionType: req.method,
