@@ -33,6 +33,7 @@ interface PublicSettings {
   };
   security: {
     allowedRoots: string[];
+    autoApproveMcpServers: string[];
   };
   mcp: {
     servers: Array<{
@@ -310,6 +311,21 @@ export const App: React.FC = () => {
       await saveSettingsPatch(
         { mcp: { servers: nextServers } },
         `Đã ${enabled ? "bật" : "tắt"} MCP "${id}".`,
+      );
+    },
+    [saveSettingsPatch, settings],
+  );
+
+  const handleToggleMcpAutoApprove = useCallback(
+    async (serverId: string, allow: boolean) => {
+      if (!settings) return;
+      const current = settings.security.autoApproveMcpServers ?? ["assistant_telegram"];
+      const next = allow
+        ? Array.from(new Set([...current, serverId]))
+        : current.filter((id) => id !== serverId);
+      await saveSettingsPatch(
+        { security: { autoApproveMcpServers: next } },
+        `Đã ${allow ? "bật" : "tắt"} tự duyệt MCP "${serverId}" ở chế độ auto/full.`,
       );
     },
     [saveSettingsPatch, settings],
@@ -942,29 +958,78 @@ export const App: React.FC = () => {
 
             <div className={styles.card}>
               <h2>MCP Servers</h2>
+              <p className={styles.muted} style={{ marginTop: 4, marginBottom: 12 }}>
+                Tự duyệt chỉ áp dụng khi <code>/approve</code> ở chế độ <code>auto</code> hoặc{" "}
+                <code>full</code> (<code>ask</code> luôn hỏi); Hard Denylist vẫn bị chặn ở mọi chế độ.
+              </p>
 
               <div className={styles.list}>
-                {settings.mcp.servers.map((srv) => (
-                  <div key={srv.id} className={styles.listItem}>
-                    <div>
+                {(() => {
+                  const autoList = settings.security.autoApproveMcpServers ?? ["assistant_telegram"];
+                  const tgAuto = autoList.includes("assistant_telegram");
+                  return (
+                    <div key="assistant_telegram" className={styles.listItem}>
                       <div>
-                        <strong>{srv.name}</strong>{" "}
-                        <span className={styles.muted}>({srv.id})</span>
+                        <div>
+                          <strong>Telegram nội bộ</strong>{" "}
+                          <span className={styles.muted}>(assistant_telegram · Nội bộ)</span>
+                        </div>
+                        <div className={styles.muted}>
+                          Gửi tin nhắn, ảnh và tệp qua Telegram nội bộ (đi qua PathPolicy).
+                        </div>
+                        <div className={styles.mono}>internal-ipc /internal/mcp</div>
                       </div>
-                      <div className={styles.muted}>{srv.description}</div>
-                      <div className={styles.mono}>
-                        {srv.command} {srv.args.join(" ")}
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className={`${styles.btn} ${tgAuto ? styles.btnPrimary : ""}`}
+                          onClick={() =>
+                            void handleToggleMcpAutoApprove("assistant_telegram", !tgAuto)
+                          }
+                        >
+                          {tgAuto ? "Tự duyệt: Bật" : "Tự duyệt: Tắt"}
+                        </button>
+                        <button type="button" className={`${styles.btn} ${styles.btnPrimary}`} disabled>
+                          Luôn bật
+                        </button>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      className={`${styles.btn} ${srv.enabled ? styles.btnPrimary : ""}`}
-                      onClick={() => void handleToggleMcp(srv.id, !srv.enabled)}
-                    >
-                      {srv.enabled ? "Đang bật" : "Đang tắt"}
-                    </button>
-                  </div>
-                ))}
+                  );
+                })()}
+                {settings.mcp.servers.map((srv) => {
+                  const autoList = settings.security.autoApproveMcpServers ?? ["assistant_telegram"];
+                  const isAutoApproved = autoList.includes(srv.id);
+                  return (
+                    <div key={srv.id} className={styles.listItem}>
+                      <div>
+                        <div>
+                          <strong>{srv.name}</strong>{" "}
+                          <span className={styles.muted}>({srv.id})</span>
+                        </div>
+                        <div className={styles.muted}>{srv.description}</div>
+                        <div className={styles.mono}>
+                          {srv.command} {srv.args.join(" ")}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className={`${styles.btn} ${isAutoApproved ? styles.btnPrimary : ""}`}
+                          onClick={() => void handleToggleMcpAutoApprove(srv.id, !isAutoApproved)}
+                        >
+                          {isAutoApproved ? "Tự duyệt: Bật" : "Tự duyệt: Tắt"}
+                        </button>
+                        <button
+                          type="button"
+                          className={`${styles.btn} ${srv.enabled ? styles.btnPrimary : ""}`}
+                          onClick={() => void handleToggleMcp(srv.id, !srv.enabled)}
+                        >
+                          {srv.enabled ? "Đang bật" : "Đang tắt"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
 
               <form

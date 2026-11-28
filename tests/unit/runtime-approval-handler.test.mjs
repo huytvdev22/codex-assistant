@@ -784,6 +784,19 @@ describe("runtime-approval-handler", () => {
         (await handleRuntimeServerRequest(env, tgPhotoReq, env.thread, { exactTurnMatched: true, userId: "user-1" })).decision,
         "allow",
       );
+
+      // Bật autoApproveMcpServers cho agent-desktop và tắt cho assistant_telegram -> đổi hành vi theo cấu hình
+      env.settingsStore.update({
+        security: { autoApproveMcpServers: ["agent-desktop"] },
+      });
+      assert.equal(
+        (await handleRuntimeServerRequest(env, externalReq, env.thread, { exactTurnMatched: true, userId: "user-1" })).decision,
+        "allow",
+      );
+      assert.equal(
+        (await handleRuntimeServerRequest(env, tgPhotoReq, env.thread, { exactTurnMatched: true, userId: "user-1" })).decision,
+        "require_approval",
+      );
     } finally {
       env.assistantDb.close();
     }

@@ -2421,13 +2421,19 @@ export class TelegramBotService {
       return;
     }
 
+    const autoApproveSet = new Set(
+      this.settingsStore.getInternal().security?.autoApproveMcpServers ?? ["assistant_telegram"],
+    );
     const lines = ["🔌 <b>Trạng thái MCP Servers</b>"];
     for (const srv of servers) {
       const toolCount = Object.keys(srv.tools || {}).length;
       const runtime = this.resolveMcpDisplayStatus(srv);
+      const autoNote = autoApproveSet.has(srv.name)
+        ? " · ⚡ tự duyệt (auto/full)"
+        : " · 🛡️ hỏi thủ công";
       const errNote = srv.toolsError ? ` — ⚠️ ${escapeTelegramHtml(truncateText(srv.toolsError, 100))}` : "";
       lines.push(
-        `• <b>${escapeTelegramHtml(srv.name)}</b>: <code>${escapeTelegramHtml(runtime)}</code> · ${toolCount} tool${errNote}`,
+        `• <b>${escapeTelegramHtml(srv.name)}</b>: <code>${escapeTelegramHtml(runtime)}</code> · ${toolCount} tool${autoNote}${errNote}`,
       );
     }
 

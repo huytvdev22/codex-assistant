@@ -33,6 +33,7 @@ export interface AssistantSettings {
   };
   security: {
     allowedRoots: string[];
+    autoApproveMcpServers: string[];
   };
   mcp: {
     servers: McpServerEntry[];
@@ -105,6 +106,7 @@ export function createDefaultSettings(paths: AssistantPaths): AssistantSettings 
         path.join(paths.homeDir, "Downloads"),
         path.join(paths.homeDir, "Desktop"),
       ],
+      autoApproveMcpServers: ["assistant_telegram"],
     },
     mcp: {
       servers: getDefaultPresetMcpServers(),
@@ -183,6 +185,12 @@ export class SettingsStore {
           .filter(Boolean),
       ),
     );
+    const rawAutoMcp = Array.isArray(sec.autoApproveMcpServers)
+      ? sec.autoApproveMcpServers
+      : defaults.security.autoApproveMcpServers;
+    const autoApproveMcpServers = Array.from(
+      new Set(rawAutoMcp.map((item) => String(item || "").trim()).filter(Boolean)),
+    );
 
     const rawServers = Array.isArray(mcp.servers)
       ? mcp.servers
@@ -259,6 +267,7 @@ export class SettingsStore {
       },
       security: {
         allowedRoots,
+        autoApproveMcpServers,
       },
       mcp: {
         servers: Array.from(byId.values()),

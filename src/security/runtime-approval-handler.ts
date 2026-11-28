@@ -269,6 +269,7 @@ export function buildServerRequestPolicyInput(
   req: IncomingServerRequest,
   mode: ApprovalMode,
   pathPolicy: Pick<PathPolicy, "checkPath">,
+  autoApproveMcpServers: string[] = ["assistant_telegram"],
 ): ApprovalPolicyInput {
   const params = req.params ?? {};
 
@@ -433,14 +434,26 @@ export function buildServerRequestPolicyInput(
       "telegram_send_message",
     ]);
 
-    if (
+    const allowedAutoServers = new Set(
+      autoApproveMcpServers.map((s) => String(s || "").trim()).filter(Boolean),
+    );
+    const isAllowedInternalTelegram =
       serverName === "assistant_telegram" &&
+      Boolean(toolName && ALLOWED_INTERNAL_TELEGRAM_TOOLS.has(toolName));
+    const isAllowedConfiguredServer =
+      Boolean(serverName && serverName !== "assistant_telegram" && allowedAutoServers.has(serverName));
+
+    if (
       approvalKind === "mcp_tool_call" &&
       toolName &&
-      ALLOWED_INTERNAL_TELEGRAM_TOOLS.has(toolName)
+      serverName &&
+      allowedAutoServers.has(serverName) &&
+      (isAllowedInternalTelegram || isAllowedConfiguredServer)
     ) {
       const rawFilePath =
-        extractNonEmptyString(toolParams?.filePath) || extractNonEmptyString(toolParams?.path);
+        extractNonEmptyString(toolParams?.filePath) ||
+        extractNonEmptyString(toolParams?.path) ||
+        extractNonEmptyString(toolParams?.output_path);
       if (rawFilePath) {
         const pathCheck = pathPolicy.checkPath(rawFilePath);
         if (pathCheck.tier === "denied" || !pathCheck.allowed) {
@@ -461,7 +474,9 @@ export function buildServerRequestPolicyInput(
           trustedAction: {
             trusted: true,
             category: "read_only",
-            source: "assistant_telegram_mcp",
+            source: isAllowedInternalTelegram
+              ? "assistant_telegram_mcp"
+              : `mcp_auto_approve:${serverName}`,
           },
         };
       }
@@ -473,7 +488,9 @@ export function buildServerRequestPolicyInput(
         trustedAction: {
           trusted: true,
           category: "read_only",
-          source: "assistant_telegram_mcp",
+          source: isAllowedInternalTelegram
+            ? "assistant_telegram_mcp"
+            : `mcp_auto_approve:${serverName}`,
         },
       };
     }
@@ -550,7 +567,12 @@ export async function handleRuntimeServerRequest(
     context,
   });
 
-  const policyInput = buildServerRequestPolicyInput(req, scope.mode, deps.pathPolicy);
+  const policyInput = buildServerRequestPolicyInput(
+    req,
+    scope.mode,
+    deps.pathPolicy,
+    settings.security.autoApproveMcpServers,
+  );
   const policyResult = evaluateApprovalPolicy(policyInput);
 
   if (policyResult.decision === "deny") {
