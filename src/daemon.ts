@@ -118,6 +118,7 @@ export class AssistantDaemon {
       this.memoryLoader,
       this.pathPolicy,
       this.auditStore,
+      this.approvalModeStore,
     );
 
     this.telegramApi = new TelegramApiClient();

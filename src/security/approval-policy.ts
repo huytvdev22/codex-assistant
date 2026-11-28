@@ -1,3 +1,4 @@
+import path from "node:path";
 import {
   DEFAULT_APPROVAL_MODE,
   isApprovalMode,
@@ -93,43 +94,91 @@ function inspectPathChecks(
 ): PathInspectionResult {
   if (Array.isArray(pathChecks)) {
     for (const check of pathChecks) {
-      if (!check || typeof check !== "object") {
-        return {
-          status: "incomplete",
-          reason: "Kết quả kiểm tra PathPolicy không hợp lệ.",
-        };
-      }
-      if (check.tier === "denied" || check.allowed === false) {
+      if (
+        check &&
+        typeof check === "object" &&
+        !Array.isArray(check) &&
+        (check.tier === "denied" || check.allowed === false)
+      ) {
+        const reason =
+          typeof check.reason === "string" && check.reason.trim().length > 0
+            ? check.reason
+            : "Đường dẫn bị từ chối bởi PathPolicy.";
         return {
           status: "denied",
-          reason: check.reason || "Đường dẫn bị từ chối bởi PathPolicy.",
+          reason,
         };
       }
     }
   }
 
-  if (!Array.isArray(pathChecks) || pathChecks.length === 0) {
+  if (pathChecks === undefined) {
     return {
       status: "missing",
       reason: "Thiếu kết quả kiểm tra PathPolicy.",
     };
   }
 
-  if (Array.isArray(targetPaths)) {
-    const hasInvalidTarget = targetPaths.some(
-      (target) => typeof target !== "string" || target.trim().length === 0,
-    );
-    if (targetPaths.length === 0 || hasInvalidTarget || pathChecks.length < targetPaths.length) {
+  if (!Array.isArray(pathChecks) || pathChecks.length === 0) {
+    return {
+      status: "incomplete",
+      reason: "Kết quả kiểm tra PathPolicy không hợp lệ hoặc rỗng.",
+    };
+  }
+
+  if (targetPaths === undefined) {
+    return {
+      status: "missing",
+      reason: "Thiếu danh sách đường dẫn đích (targetPaths).",
+    };
+  }
+
+  if (!Array.isArray(targetPaths) || targetPaths.length === 0) {
+    return {
+      status: "incomplete",
+      reason: "Danh sách đường dẫn đích không hợp lệ hoặc rỗng.",
+    };
+  }
+
+  const seenTargets = new Set<string>();
+  for (const target of targetPaths) {
+    if (typeof target !== "string" || target.trim().length === 0) {
       return {
         status: "incomplete",
-        reason: "Danh sách kiểm tra PathPolicy không đầy đủ so với đường dẫn đích.",
+        reason: "Danh sách đường dẫn đích chứa phần tử không hợp lệ.",
       };
     }
+    const trimmedTarget = target.trim();
+    if (!path.isAbsolute(trimmedTarget)) {
+      return {
+        status: "incomplete",
+        reason: "Danh sách đường dẫn đích phải chứa đường dẫn tuyệt đối.",
+      };
+    }
+    const normalizedTarget = path.normalize(trimmedTarget);
+    if (seenTargets.has(normalizedTarget)) {
+      return {
+        status: "incomplete",
+        reason: "Danh sách đường dẫn đích chứa đường dẫn trùng lặp.",
+      };
+    }
+    seenTargets.add(normalizedTarget);
+  }
+
+  if (pathChecks.length !== targetPaths.length) {
+    return {
+      status: "incomplete",
+      reason: "Số lượng kiểm tra PathPolicy không khớp với danh sách đường dẫn đích.",
+    };
   }
 
   let hasAllowedRoot = false;
+  const seenResolvedPaths = new Set<string>();
   for (const check of pathChecks) {
     if (
+      !check ||
+      typeof check !== "object" ||
+      Array.isArray(check) ||
       check.allowed !== true ||
       (check.tier !== "workspace" && check.tier !== "allowed_root") ||
       typeof check.resolvedPath !== "string" ||
@@ -140,6 +189,27 @@ function inspectPathChecks(
         reason: "Kết quả kiểm tra PathPolicy không đầy đủ thông tin xác thực.",
       };
     }
+    const trimmedResolvedPath = check.resolvedPath.trim();
+    if (!path.isAbsolute(trimmedResolvedPath)) {
+      return {
+        status: "incomplete",
+        reason: "Đường dẫn đã giải quyết trong PathPolicy phải là đường dẫn tuyệt đối.",
+      };
+    }
+    const normalizedPath = path.normalize(trimmedResolvedPath);
+    if (seenResolvedPaths.has(normalizedPath)) {
+      return {
+        status: "incomplete",
+        reason: "Kết quả kiểm tra PathPolicy chứa đường dẫn trùng lặp.",
+      };
+    }
+    if (!seenTargets.has(normalizedPath)) {
+      return {
+        status: "incomplete",
+        reason: "Kết quả kiểm tra PathPolicy không khớp chính xác 1-1 với đường dẫn đích.",
+      };
+    }
+    seenResolvedPaths.add(normalizedPath);
     if (check.tier === "allowed_root") {
       hasAllowedRoot = true;
     }

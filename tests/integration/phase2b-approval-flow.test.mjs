@@ -4,7 +4,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
-import { TurnQueueManager } from "../../dist/codex/turn-queue-manager.js";
+import {
+  AUTO_SANDBOX_APPROVAL_POLICY,
+  TIERED_APPROVAL_POLICY,
+  TurnQueueManager,
+} from "../../dist/codex/turn-queue-manager.js";
 import { resolveAssistantPaths } from "../../dist/config/paths.js";
 import { SettingsStore } from "../../dist/config/settings-store.js";
 import { ApprovalModeStore, buildApprovalUserScopeKey } from "../../dist/db/approval-mode-store.js";
@@ -66,19 +70,38 @@ class MockCodexClient extends EventEmitter {
     this.responses = [];
     this.errors = [];
     this.turnSeq = 0;
+    this.startThreadCalls = [];
+    this.resumeThreadCalls = [];
+    this.unsubscribeCalls = [];
+    this.startTurnCalls = [];
+    this.lastPolicy = undefined;
   }
 
-  async startThread() {
+  async startThread(params) {
+    this.startThreadCalls.push(params);
+    this.lastPolicy = params.approvalPolicy;
     return { threadId: "codex-thread-1", model: "gpt-5.4", reasoningEffort: "medium" };
   }
 
   async resumeThread(params) {
-    return { threadId: params.threadId, model: "gpt-5.4", reasoningEffort: "medium" };
+    this.resumeThreadCalls.push(params);
+    const currentPolicy = this.lastPolicy ?? params.approvalPolicy;
+    this.lastPolicy = params.approvalPolicy;
+    return {
+      threadId: params.threadId,
+      model: "gpt-5.4",
+      reasoningEffort: "medium",
+      approvalPolicy: currentPolicy,
+    };
   }
 
-  async unsubscribeThread() {}
+  async unsubscribeThread(threadId) {
+    this.unsubscribeCalls.push(threadId);
+    this.lastPolicy = undefined;
+  }
 
-  async startTurn() {
+  async startTurn(params) {
+    this.startTurnCalls.push(params);
     this.turnSeq += 1;
     return { turnId: `turn-${this.turnSeq}` };
   }
@@ -322,7 +345,9 @@ describe("Phase 2B integration: TurnQueueManager + runtime approval + Telegram c
       });
 
       const menuMsg = sentMessages[sentMessages.length - 1];
-      assert.ok(menuMsg.textHtml.includes("Chính sách duyệt đã chạy ở runtime"));
+      assert.ok(menuMsg.textHtml.includes("sandbox"));
+      assert.ok(menuMsg.textHtml.includes("hard-deny"));
+      assert.ok(menuMsg.textHtml.includes("hỏi thủ công trên Telegram"));
       const autoBtnCallback = menuMsg.replyMarkup.inline_keyboard[1][0].callback_data;
       assert.ok(autoBtnCallback.startsWith("apr:s:auto:"));
 
@@ -389,9 +414,24 @@ describe("Phase 2B integration: TurnQueueManager + runtime approval + Telegram c
       );
       assert.equal(callbackAnswers[callbackAnswers.length - 1].showAlert, true);
 
-      // 5. Dùng token mới sau xoay vòng để mở xác nhận Full access rồi hủy (bk) -> xoay vòng tiếp
-      const rotatedView = editedMessages[editedMessages.length - 1];
-      const fullBtnCallback = rotatedView.replyMarkup.inline_keyboard[2][0].callback_data;
+      // 5. Sau khi chọn xong "auto" -> ẩn bàn phím bên dưới; mở /approval mới để test Full access -> Hủy (bk) -> xoay vòng
+      const savedView = editedMessages[editedMessages.length - 1];
+      assert.deepEqual(savedView.replyMarkup, { inline_keyboard: [] });
+
+      await bot.handleUpdate({
+        update_id: 50,
+        message: {
+          message_id: 12,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 1001, type: "supergroup" },
+          from: { id: 5001 },
+          is_topic_message: true,
+          message_thread_id: 77,
+          text: "/approval",
+        },
+      });
+      const menuMsg2 = sentMessages[sentMessages.length - 1];
+      const fullBtnCallback = menuMsg2.replyMarkup.inline_keyboard[2][0].callback_data;
       await bot.handleUpdate({
         update_id: 6,
         callback_query: {
@@ -399,7 +439,7 @@ describe("Phase 2B integration: TurnQueueManager + runtime approval + Telegram c
           from: { id: 5001 },
           data: fullBtnCallback,
           message: {
-            message_id: 101,
+            message_id: 102,
             chat: { id: 1001 },
             is_topic_message: true,
             message_thread_id: 77,
@@ -418,7 +458,7 @@ describe("Phase 2B integration: TurnQueueManager + runtime approval + Telegram c
           from: { id: 5001 },
           data: cancelCallback,
           message: {
-            message_id: 101,
+            message_id: 102,
             chat: { id: 1001 },
             is_topic_message: true,
             message_thread_id: 77,
@@ -434,7 +474,7 @@ describe("Phase 2B integration: TurnQueueManager + runtime approval + Telegram c
           from: { id: 5001 },
           data: confirmCallback,
           message: {
-            message_id: 101,
+            message_id: 102,
             chat: { id: 1001 },
             is_topic_message: true,
             message_thread_id: 77,
@@ -454,7 +494,7 @@ describe("Phase 2B integration: TurnQueueManager + runtime approval + Telegram c
           from: { id: 5001 },
           data: cancelCallback,
           message: {
-            message_id: 101,
+            message_id: 102,
             chat: { id: 1001 },
             is_topic_message: true,
             message_thread_id: 77,
@@ -462,6 +502,167 @@ describe("Phase 2B integration: TurnQueueManager + runtime approval + Telegram c
         },
       });
       assert.equal(callbackAnswers[callbackAnswers.length - 1].showAlert, true);
+    } finally {
+      env.assistantDb.close();
+    }
+  });
+
+  it("TurnQueueManager ánh xạ AskForApproval theo mode và unsubscribe+resume khi đổi mode", async () => {
+    const env = createIntegrationEnv();
+    try {
+      const codexClient = new MockCodexClient();
+      const homeSync = {
+        sync: () => {},
+        resolveEffectiveModel: () => "gpt-5.4",
+      };
+      const memoryLoader = {
+        buildDeveloperInstructions: () => "dev-instructions",
+      };
+      const turnQueue = new TurnQueueManager(
+        codexClient,
+        env.paths,
+        env.settingsStore,
+        homeSync,
+        env.threadStore,
+        memoryLoader,
+        env.pathPolicy,
+        env.auditStore,
+        env.approvalModeStore,
+      );
+
+      // Turn 1: mặc định ask -> TIERED_APPROVAL_POLICY
+      const turn1Promise = turnQueue.enqueueTurn({
+        chatId: "1001",
+        topicId: null,
+        userId: "5001",
+        promptText: "Lượt 1",
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      codexClient.emit("notification", {
+        method: "turn/completed",
+        params: { threadId: "codex-thread-1", turn: { id: "turn-1", status: "completed" } },
+      });
+      await turn1Promise;
+
+      assert.deepEqual(codexClient.startThreadCalls[0].approvalPolicy, TIERED_APPROVAL_POLICY);
+      assert.deepEqual(codexClient.startTurnCalls[0].approvalPolicy, TIERED_APPROVAL_POLICY);
+
+      // Đổi user sang auto -> Turn 2 phải unsubscribeThread + resumeThread với AUTO_SANDBOX_APPROVAL_POLICY
+      env.approvalModeStore.setMode("auto", buildApprovalUserScopeKey("5001"));
+      const turn2Promise = turnQueue.enqueueTurn({
+        chatId: "1001",
+        topicId: null,
+        userId: "5001",
+        promptText: "Lượt 2",
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      codexClient.emit("notification", {
+        method: "turn/completed",
+        params: { threadId: "codex-thread-1", turn: { id: "turn-2", status: "completed" } },
+      });
+      await turn2Promise;
+
+      assert.equal(codexClient.unsubscribeCalls.length, 1);
+      assert.equal(codexClient.resumeThreadCalls.length, 2);
+      assert.deepEqual(
+        codexClient.resumeThreadCalls[1].approvalPolicy,
+        AUTO_SANDBOX_APPROVAL_POLICY,
+      );
+      assert.deepEqual(codexClient.startTurnCalls[1].approvalPolicy, AUTO_SANDBOX_APPROVAL_POLICY);
+
+      // User không hợp lệ -> luôn fallback về TIERED_APPROVAL_POLICY (ask)
+      const turn3Promise = turnQueue.enqueueTurn({
+        chatId: "1001",
+        topicId: null,
+        userId: "9999",
+        promptText: "Lượt 3",
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      codexClient.emit("notification", {
+        method: "turn/completed",
+        params: { threadId: "codex-thread-1", turn: { id: "turn-3", status: "completed" } },
+      });
+      await turn3Promise;
+
+      assert.deepEqual(codexClient.startTurnCalls[2].approvalPolicy, TIERED_APPROVAL_POLICY);
+    } finally {
+      env.assistantDb.close();
+    }
+  });
+
+  it("hủy được ngay lượt đang xếp hàng chờ provider qua interruptByThreadKey mà không làm kẹt lượt khác", async () => {
+    const env = createIntegrationEnv();
+    try {
+      const codexClient = new MockCodexClient();
+      const homeSync = {
+        sync: () => {},
+        resolveEffectiveModel: () => "chatgpt/gpt-6.2",
+      };
+      const memoryLoader = {
+        buildDeveloperInstructions: () => "dev-instructions",
+      };
+      const turnQueue = new TurnQueueManager(
+        codexClient,
+        env.paths,
+        env.settingsStore,
+        homeSync,
+        env.threadStore,
+        memoryLoader,
+        env.pathPolicy,
+        env.auditStore,
+        env.approvalModeStore,
+      );
+
+      // Lượt 1 ở DM giữ khóa provider chatgpt
+      const dmTurnPromise = turnQueue.enqueueTurn({
+        chatId: "1001",
+        topicId: null,
+        userId: "5001",
+        promptText: "Lượt DM đang chờ duyệt",
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(codexClient.startTurnCalls.length, 1);
+
+      // Lượt 2 ở topic 77 xếp hàng chờ provider chatgpt
+      const topicTurnPromise = turnQueue.enqueueTurn({
+        chatId: "1001",
+        topicId: 77,
+        userId: "5001",
+        promptText: "alo",
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(codexClient.startTurnCalls.length, 1);
+
+      // Bấm Dừng trên topic 77 -> phải hủy được ngay lượt đang xếp hàng
+      const stoppedQueued = await turnQueue.interruptByThreadKey("1001:topic:77");
+      assert.equal(stoppedQueued, true);
+
+      const topicRes = await topicTurnPromise;
+      assert.equal(topicRes.status, "interrupted");
+      assert.equal(codexClient.startTurnCalls.length, 1);
+
+      // Hoàn tất lượt 1 ở DM -> lượt 3 ở topic 77 vẫn chạy bình thường
+      codexClient.emit("notification", {
+        method: "turn/completed",
+        params: { threadId: "codex-thread-1", turn: { id: "turn-1", status: "completed" } },
+      });
+      const dmRes = await dmTurnPromise;
+      assert.equal(dmRes.status, "completed");
+
+      const nextTopicPromise = turnQueue.enqueueTurn({
+        chatId: "1001",
+        topicId: 77,
+        userId: "5001",
+        promptText: "Lượt mới sau khi hủy",
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(codexClient.startTurnCalls.length, 2);
+      codexClient.emit("notification", {
+        method: "turn/completed",
+        params: { threadId: "codex-thread-1", turn: { id: "turn-2", status: "completed" } },
+      });
+      const nextTopicRes = await nextTopicPromise;
+      assert.equal(nextTopicRes.status, "completed");
     } finally {
       env.assistantDb.close();
     }

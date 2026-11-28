@@ -29,7 +29,13 @@ import {
   parseLimitsFilter,
   type LimitsFilter,
 } from "./limits-formatter.js";
-import { escapeTelegramHtml, sanitizeToken, type TelegramApiClient } from "./telegram-api-client.js";
+import {
+  escapeTelegramHtml,
+  sanitizeToken,
+  type TelegramApiClient,
+  type TelegramApiResult,
+  type TelegramBotCommandScope,
+} from "./telegram-api-client.js";
 import {
   buildTurnReplyMarkup,
   formatLiveProgressHtml,
@@ -59,6 +65,24 @@ const TELEGRAM_CALLBACK_MAX_BYTES = 64;
 const APPROVAL_MENU_TTL_MS = 15 * 60 * 1000;
 const APPROVAL_FULL_CONFIRM_TTL_MS = 5 * 60 * 1000;
 const APPROVAL_SESSION_MAX_ENTRIES = 100;
+const DEFAULT_COMMAND_RETRY_DELAYS_MS = [1000, 2000];
+
+const TELEGRAM_BOT_COMMANDS: Array<{ command: string; description: string }> = [
+  { command: "menu", description: "Mở bảng nút bấm chọn nhanh lệnh" },
+  { command: "status", description: "Xem trạng thái trợ lý & lượt chạy" },
+  { command: "thinking", description: "Chọn mức độ thinking (low/medium/high)" },
+  { command: "skills", description: "Xem & gắn skill cho tin kế tiếp" },
+  { command: "mcp", description: "Trạng thái các MCP server" },
+  { command: "memory", description: "Xem bộ nhớ trợ lý" },
+  { command: "remember", description: "Ghi nhớ nhanh vào notes.md" },
+  { command: "limits", description: "Xem quota tài khoản AI Web" },
+  { command: "model", description: "Đổi model AI cho luồng hiện tại" },
+  { command: "approval", description: "Chọn chế độ duyệt thao tác (ask/auto/full)" },
+  { command: "new", description: "Bắt đầu cuộc hội thoại mới" },
+  { command: "threads", description: "Danh sách các luồng/Topic" },
+  { command: "stop", description: "Dừng lượt xử lý đang chạy" },
+  { command: "help", description: "Hướng dẫn sử dụng" },
+];
 
 type MemoryTab = "notes" | "profile" | "preferences";
 type InlineButton = { text: string; callback_data: string };
@@ -115,7 +139,7 @@ function buildWelcomeHelpHtml(): string {
     "• /remember &lt;nội dung&gt; — Ghi nhớ nhanh vào notes.md",
     "• /limits — Xem quota tài khoản AI Web",
     "• /model — Chọn model AI cho luồng này",
-    "• /approval — Chọn chế độ duyệt thao tác (Ask / Approve for me / Full access)",
+    "• /approval (hoặc /approve) — Chọn chế độ duyệt thao tác (Ask / Approve for me / Full access)",
     "• /new — Tạo phiên hội thoại mới",
     "• /threads — Xem danh sách luồng/Topic",
     "• /stop — Dừng lượt đang chạy",
@@ -212,6 +236,28 @@ function formatApprovalModeLabel(mode: ApprovalMode): string {
   return "Ask for approval";
 }
 
+function parseSlashCommand(rawText: string): { command: string; mention: string | null } {
+  const head = String(rawText || "").trim().split(/\s+/)[0] || "";
+  if (!head.startsWith("/")) {
+    return { command: "", mention: null };
+  }
+  const atIndex = head.indexOf("@");
+  if (atIndex === -1) {
+    return { command: head.toLowerCase(), mention: null };
+  }
+  const command = head.slice(0, atIndex).toLowerCase();
+  const mention = head.slice(atIndex + 1).trim().replace(/^@+/, "").toLowerCase() || null;
+  return { command, mention };
+}
+
+function isRetryableTelegramSetupError(res: TelegramApiResult<unknown>): boolean {
+  if (res.aborted) return false;
+  const code = res.errorCode ?? res.statusCode;
+  if (code === undefined) return true;
+  if (code === 429) return true;
+  return code >= 500;
+}
+
 function renderApprovalModeView(params: {
   userId: string;
   currentMode: ApprovalMode;
@@ -220,17 +266,14 @@ function renderApprovalModeView(params: {
   const { userId, currentMode, sessionToken } = params;
   const currentLabel = formatApprovalModeLabel(currentMode);
   const textHtml = [
-    "🛡️ <b>Chế độ duyệt thao tác (/approval)</b>",
-    `• Chế độ hiện tại: <b>${escapeTelegramHtml(currentLabel)}</b> (<code>${escapeTelegramHtml(currentMode)}</code>)`,
-    `• Áp dụng riêng cho người dùng Telegram: <code>${escapeTelegramHtml(userId)}</code> (mặc định: <code>ask</code>)`,
+    "🛡️ <b>Chế độ duyệt (/approval · /approve)</b>",
+    `Hiện tại: <b>${escapeTelegramHtml(currentLabel)}</b> (<code>${escapeTelegramHtml(currentMode)}</code>) · User: <code>${escapeTelegramHtml(userId)}</code>`,
     "",
-    "<b>Các lựa chọn:</b>",
-    "• <b>Ask for approval</b> (<code>ask</code>): Luôn hỏi xác nhận trước khi chạy lệnh hoặc sửa tệp cần duyệt.",
-    "• <b>Approve for me</b> (<code>auto</code>): Lưu cấu hình tự động duyệt thao tác thông thường trong phạm vi cho phép (lưu ý: mọi yêu cầu RPC duyệt hiện tại của Codex vẫn giữ xác nhận thủ công trên Telegram trừ khi bị Hard Denylist tự động từ chối).",
-    "• <b>Full access</b> (<code>full</code>): Lưu cấu hình tự động duyệt ở mức cao nhất (yêu cầu xác nhận riêng; mọi yêu cầu RPC duyệt hiện tại của Codex vẫn giữ xác nhận thủ công trên Telegram trừ khi bị Hard Denylist tự động từ chối).",
+    "• <b>Ask for approval</b> (<code>ask</code>): Luôn hỏi trên Telegram.",
+    "• <b>Approve for me</b> (<code>auto</code>): Giảm hỏi quy tắc/skill trong sandbox &amp; tự cấp quyền đọc/workspace (không phải toàn quyền).",
+    "• <b>Full access</b> (<code>full</code>): Tự cấp thêm quyền ghi trong <code>Allowed Roots</code> theo lượt, cần xác nhận riêng (không phải toàn quyền).",
     "",
-    "🔒 <b>Giới hạn bảo mật:</b> Mọi chế độ đều giữ nguyên cơ chế sandbox và danh sách cấm cứng (hard-deny / PathPolicy) hiện có.",
-    "ℹ️ <b>Lưu ý thực thi:</b> Chính sách duyệt đã chạy ở runtime — các đường dẫn thuộc danh sách cấm cứng (<code>PathPolicy / Hard Denylist</code>) luôn bị từ chối tự động ở mọi chế độ. Tuy nhiên, mọi yêu cầu RPC duyệt hiện tại của Codex (lệnh shell, <code>fileChange</code>, <code>applyPatchApproval</code>, cấp quyền, MCP, nhập liệu) đều chưa có bằng chứng ủy quyền đầy đủ hoặc thuộc phạm vi vượt sandbox nên vẫn giữ xác nhận thủ công trên Telegram.",
+    "🔒 <i>Luôn giữ sandbox &amp; hard-deny (PathPolicy). Lệnh shell, sửa tệp thiếu ngữ cảnh, mạng và MCP vẫn hỏi thủ công trên Telegram.</i>",
   ].join("\n");
 
   const replyMarkup: InlineKeyboardMarkup = {
@@ -268,12 +311,11 @@ function renderApprovalFullConfirmView(params: {
   const { userId, confirmToken, sessionToken } = params;
   const textHtml = [
     "⚠️ <b>Xác nhận bật chế độ Full access</b>",
-    `Bạn đang yêu cầu chuyển chế độ duyệt của người dùng <code>${escapeTelegramHtml(userId)}</code> sang <b>Full access</b> (<code>full</code>).`,
+    `Áp dụng cho user <code>${escapeTelegramHtml(userId)}</code> (<code>full</code>).`,
     "",
-    "🔒 <b>Giới hạn bảo mật:</b> Mọi chế độ vẫn giữ nguyên cơ chế sandbox và danh sách cấm cứng (hard-deny / PathPolicy) hiện có.",
-    "ℹ️ <b>Lưu ý thực thi:</b> Chính sách duyệt chỉ tự động cho phép các thao tác đã được xác thực đầy đủ và nằm trong giới hạn an toàn. Mọi yêu cầu RPC duyệt hiện tại của Codex vẫn yêu cầu xác nhận thủ công trên Telegram (trừ khi bị từ chối tự động bởi Hard Denylist).",
+    "🔒 <i>Full access không phải toàn quyền: vẫn giữ sandbox, hard-deny (PathPolicy) và hỏi thủ công trên Telegram cho lệnh shell, sửa tệp thiếu ngữ cảnh, mạng và MCP.</i>",
     "",
-    "Hãy xác nhận rằng bạn muốn lưu chế độ <b>Full access</b> cho tài khoản này:",
+    "Xác nhận lưu chế độ <b>Full access</b>?",
   ].join("\n");
 
   return {
@@ -286,6 +328,20 @@ function renderApprovalFullConfirmView(params: {
         ],
       ],
     },
+  };
+}
+
+function renderApprovalModeSavedView(params: {
+  userId: string;
+  savedMode: ApprovalMode;
+}): { textHtml: string; replyMarkup: InlineKeyboardMarkup } {
+  const label = formatApprovalModeLabel(params.savedMode);
+  return {
+    textHtml: [
+      `🛡️ Đã đặt chế độ duyệt: <b>${escapeTelegramHtml(label)}</b> (<code>${escapeTelegramHtml(params.savedMode)}</code>) · User: <code>${escapeTelegramHtml(params.userId)}</code>`,
+      "🔒 <i>Luôn giữ sandbox &amp; hard-deny (PathPolicy).</i>",
+    ].join("\n"),
+    replyMarkup: { inline_keyboard: [] },
   };
 }
 
@@ -350,6 +406,8 @@ export class TelegramBotService {
     lastError: null,
   };
 
+  private readonly commandRetryDelaysMs: number[];
+
   constructor(
     private readonly apiClient: TelegramApiClient,
     private readonly settingsStore: SettingsStore,
@@ -361,7 +419,11 @@ export class TelegramBotService {
     private readonly homeSync: CodexHomeSynchronizer,
     private readonly auditStore: AuditStore,
     private readonly logger: Pick<Console, "info" | "warn" | "error"> = console,
+    options: { commandRetryDelaysMs?: number[] } = {},
   ) {
+    this.commandRetryDelaysMs = Array.isArray(options.commandRetryDelaysMs)
+      ? options.commandRetryDelaysMs
+      : DEFAULT_COMMAND_RETRY_DELAYS_MS;
     this.approvalPresenter.setOnMessageSent?.((chatId, topicId) => {
       this.markThreadActivity(chatId, topicId);
     });
@@ -449,7 +511,7 @@ export class TelegramBotService {
     const token = ++this.loopToken;
     this.status = { state: "listening", lastPollAt: null, lastError: null };
 
-    void this.registerCommands(settings.telegram.botToken);
+    void this.registerCommands(settings.telegram.botToken, token);
     void this.runPollLoop(token);
     return true;
   }
@@ -477,28 +539,114 @@ export class TelegramBotService {
     this.start();
   }
 
-  private async registerCommands(botToken: string): Promise<void> {
-    const commands = [
-      { command: "menu", description: "Mở bảng nút bấm chọn nhanh lệnh" },
-      { command: "status", description: "Xem trạng thái trợ lý & lượt chạy" },
-      { command: "thinking", description: "Chọn mức độ thinking (low/medium/high)" },
-      { command: "skills", description: "Xem & gắn skill cho tin kế tiếp" },
-      { command: "mcp", description: "Trạng thái các MCP server" },
-      { command: "memory", description: "Xem bộ nhớ trợ lý" },
-      { command: "remember", description: "Ghi nhớ nhanh vào notes.md" },
-      { command: "limits", description: "Xem quota tài khoản AI Web" },
-      { command: "model", description: "Đổi model AI cho luồng hiện tại" },
-      { command: "approval", description: "Chọn chế độ duyệt thao tác (ask/auto/full)" },
-      { command: "new", description: "Bắt đầu cuộc hội thoại mới" },
-      { command: "threads", description: "Danh sách các luồng/Topic" },
-      { command: "stop", description: "Dừng lượt xử lý đang chạy" },
-      { command: "help", description: "Hướng dẫn sử dụng" },
+  private buildCommandRegistrationScopes(): Array<{
+    label: string;
+    scope?: TelegramBotCommandScope;
+  }> {
+    const settings = this.settingsStore.getInternal();
+    const scopes: Array<{ label: string; scope?: TelegramBotCommandScope }> = [
+      { label: "default" },
+      { label: "all_group_chats", scope: { type: "all_group_chats" } },
     ];
-    await Promise.allSettled([
-      this.apiClient.setMyCommands(botToken, commands),
-      this.apiClient.setMyCommands(botToken, commands, { type: "all_group_chats" }),
-      this.apiClient.setChatMenuButton(botToken, { type: "commands" }),
-    ]);
+
+    const allowedChatIds = Array.from(
+      new Set(
+        String(settings.telegram.allowedChatId || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    );
+    const rawUserId = String(settings.telegram.allowedUserId || "").trim();
+    const parsedUserId = Number(rawUserId);
+    const hasNumericUserId = Number.isSafeInteger(parsedUserId) && parsedUserId > 0;
+
+    for (const chatId of allowedChatIds) {
+      scopes.push({
+        label: `chat:${chatId}`,
+        scope: { type: "chat", chat_id: chatId },
+      });
+      if (chatId.startsWith("-") && hasNumericUserId) {
+        scopes.push({
+          label: `chat_member:${chatId}:${parsedUserId}`,
+          scope: { type: "chat_member", chat_id: chatId, user_id: parsedUserId },
+        });
+      }
+    }
+
+    return scopes;
+  }
+
+  private async executeSetupStepWithRetry(
+    botToken: string,
+    loopToken: number | undefined,
+    stepLabel: string,
+    fn: () => Promise<TelegramApiResult<boolean>>,
+  ): Promise<boolean> {
+    const maxAttempts = 1 + this.commandRetryDelaysMs.length;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (loopToken !== undefined && (!this.running || this.loopToken !== loopToken)) {
+        return false;
+      }
+
+      let res: TelegramApiResult<boolean>;
+      try {
+        res = await fn();
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        res = {
+          ok: false,
+          error: sanitizeToken(msg, botToken),
+        };
+      }
+
+      if (res && res.ok) {
+        return true;
+      }
+
+      const safeErr = sanitizeToken(
+        res?.error || "Telegram API trả về ok=false không rõ nguyên nhân",
+        botToken,
+      );
+      const retryable = !res || isRetryableTelegramSetupError(res);
+      const hasNextAttempt = attempt < maxAttempts;
+
+      if (!retryable || !hasNextAttempt) {
+        this.logger.warn(
+          `[TelegramBotService] Đăng ký ${stepLabel} thất bại (lần ${attempt}/${maxAttempts}): ${safeErr}`,
+        );
+        return false;
+      }
+
+      const delayMs = Math.max(0, this.commandRetryDelaysMs[attempt - 1] ?? 0);
+      this.logger.warn(
+        `[TelegramBotService] Đăng ký ${stepLabel} lỗi tạm thời (lần ${attempt}/${maxAttempts}): ${safeErr}; thử lại sau ${delayMs}ms.`,
+      );
+      if (delayMs > 0) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, delayMs);
+          timer.unref?.();
+        });
+      }
+    }
+
+    return false;
+  }
+
+  private async registerCommands(botToken: string, loopToken?: number): Promise<void> {
+    const scopes = this.buildCommandRegistrationScopes();
+    const tasks: Array<Promise<boolean>> = scopes.map(({ label, scope }) =>
+      this.executeSetupStepWithRetry(botToken, loopToken, `setMyCommands(${label})`, () =>
+        this.apiClient.setMyCommands(botToken, TELEGRAM_BOT_COMMANDS, scope),
+      ),
+    );
+    tasks.push(
+      this.executeSetupStepWithRetry(botToken, loopToken, "setChatMenuButton(commands)", () =>
+        this.apiClient.setChatMenuButton(botToken, { type: "commands" }),
+      ),
+    );
+    await Promise.all(tasks);
   }
 
   /**
@@ -1367,7 +1515,7 @@ export class TelegramBotService {
 
     if (commandName === "status") {
       await this.apiClient.answerCallbackQuery({ botToken, callbackQueryId: cbId });
-      await this.handleStatusCommand(botToken, chatId, topicId, thread, settings, messageId);
+      await this.handleStatusCommand(botToken, chatId, topicId, thread, settings, messageId, userId);
       return;
     }
 
@@ -1469,9 +1617,19 @@ export class TelegramBotService {
     rawText: string,
     userId: string,
   ): Promise<boolean> {
-    const cmd = rawText.split(/\s+/)[0].split("@")[0].toLowerCase();
-    const thread = this.threadStore.getOrCreate(chatId, topicId, topicTitle);
+    const { command: cmd, mention } = parseSlashCommand(rawText);
+    if (!cmd) return false;
+
     const settings = this.settingsStore.getInternal();
+    const configuredUsername = String(settings.telegram.botUsername || "")
+      .trim()
+      .replace(/^@+/, "")
+      .toLowerCase();
+    if (mention && configuredUsername && mention !== configuredUsername) {
+      return true;
+    }
+
+    const thread = this.threadStore.getOrCreate(chatId, topicId, topicTitle);
 
     if (cmd === "/menu") {
       await this.handleMenuCommand(botToken, chatId, topicId);
@@ -1514,7 +1672,7 @@ export class TelegramBotService {
     }
 
     if (cmd === "/status") {
-      await this.handleStatusCommand(botToken, chatId, topicId, thread, settings);
+      await this.handleStatusCommand(botToken, chatId, topicId, thread, settings, null, userId);
       return true;
     }
 
@@ -1558,7 +1716,7 @@ export class TelegramBotService {
       return true;
     }
 
-    if (cmd === "/approval") {
+    if (cmd === "/approval" || cmd === "/approve") {
       await this.handleApprovalCommand(botToken, chatId, topicId, userId);
       return true;
     }
@@ -1587,16 +1745,26 @@ export class TelegramBotService {
     thread: ReturnType<ThreadStore["getOrCreate"]>,
     settings: ReturnType<SettingsStore["getInternal"]>,
     editMessageId: number | null = null,
+    userId?: string,
   ): Promise<void> {
     const active = this.turnQueue.getActiveTurnsSnapshot();
     const currentModel = thread.modelOverride || this.homeSync.resolveEffectiveModel(settings);
     const currentEffort = thread.reasoningEffort ?? settings.gateway.reasoningEffort;
     const effortSuffix = thread.reasoningEffort ? "riêng cho luồng" : "mặc định hệ thống";
+    const approvalMode =
+      this.approvalModeStore && userId
+        ? this.approvalModeStore.getMode(buildApprovalUserScopeKey(userId))
+        : null;
     const lines = [
       "📊 <b>Trạng thái Trợ lý</b>",
       `• Luồng: <code>${escapeTelegramHtml(thread.threadKey)}</code>`,
       `• Model hiện tại: <code>${escapeTelegramHtml(currentModel)}</code>`,
       `• Mức thinking: <code>${escapeTelegramHtml(currentEffort)}</code> (${effortSuffix})`,
+      ...(approvalMode
+        ? [
+            `• Chế độ duyệt: <b>${escapeTelegramHtml(formatApprovalModeLabel(approvalMode))}</b> (<code>${escapeTelegramHtml(approvalMode)}</code>)`,
+          ]
+        : []),
       `• Số lượt đang chạy: <b>${active.length}</b>`,
     ];
     for (const item of active) {
@@ -1952,11 +2120,11 @@ export class TelegramBotService {
         actor: `telegram-user:${userId}`,
         summary: `Đặt chế độ duyệt sang ${label} (${savedMode})`,
       });
-      const nextSessionToken = this.createApprovalMenuSession(userId, chatId, topicId);
-      const view = renderApprovalModeView({
+      this.approvalMenuSessions.delete(sessionToken);
+      this.clearApprovalFullConfirmationsForUser(userId);
+      const view = renderApprovalModeSavedView({
         userId,
-        currentMode: savedMode,
-        sessionToken: nextSessionToken,
+        savedMode,
       });
       await this.apiClient.answerCallbackQuery({
         botToken,
@@ -2031,11 +2199,11 @@ export class TelegramBotService {
         actor: `telegram-user:${userId}`,
         summary: "Xác nhận đặt chế độ duyệt sang Full access (full)",
       });
-      const nextSessionToken = this.createApprovalMenuSession(userId, chatId, topicId);
-      const view = renderApprovalModeView({
+      this.approvalMenuSessions.delete(pending.sessionToken);
+      this.clearApprovalFullConfirmationsForUser(userId);
+      const view = renderApprovalModeSavedView({
         userId,
-        currentMode: savedMode,
-        sessionToken: nextSessionToken,
+        savedMode,
       });
       await this.apiClient.answerCallbackQuery({
         botToken,
@@ -2516,6 +2684,20 @@ export class TelegramBotService {
     replyToMessageId: number | null;
   }): Promise<void> {
     const thread = this.threadStore.getOrCreate(params.chatId, params.topicId, params.topicTitle);
+    const settings = this.settingsStore.getInternal();
+    const targetModel = thread.modelOverride || this.homeSync.resolveEffectiveModel(settings);
+    const targetProvider = inferProviderFromSlug(targetModel);
+    const activeSnapshot = this.turnQueue.getActiveTurnsSnapshot?.() ?? [];
+    const blockingTurn = activeSnapshot.find(
+      (item) => item.threadKey === thread.threadKey || item.provider === targetProvider,
+    );
+    const initialQueueMarkdown = blockingTurn
+      ? `⏳ *Đang xếp hàng chờ lượt khác...*\n_Đang chạy: \`${blockingTurn.threadKey}\` (${blockingTurn.statusLine})_`
+      : "⏳ *Đang xếp hàng & khởi chạy trợ lý...*";
+    const initialQueueHtml = blockingTurn
+      ? `⏳ <b>Đang xếp hàng chờ lượt khác...</b>\n<i>Đang chạy: <code>${escapeTelegramHtml(blockingTurn.threadKey)}</code> (${escapeTelegramHtml(blockingTurn.statusLine)})</i>`
+      : "⏳ <b>Đang xếp hàng &amp; khởi chạy trợ lý...</b>";
+
     let placeholderId: number | null = null;
     let useDraft = false;
     let draftId = 0;
@@ -2528,7 +2710,7 @@ export class TelegramBotService {
         chatId: params.chatId,
         topicId: params.topicId,
         draftId,
-        richMessage: { markdown: "⏳ *Đang xếp hàng & khởi chạy trợ lý...*" },
+        richMessage: { markdown: initialQueueMarkdown },
         canStop: true,
         keepOnStop: false,
       });
@@ -2544,7 +2726,7 @@ export class TelegramBotService {
         chatId: params.chatId,
         topicId: params.topicId,
         replyToMessageId: params.replyToMessageId,
-        textHtml: "⏳ <b>Đang xếp hàng & khởi chạy trợ lý...</b>",
+        textHtml: initialQueueHtml,
         replyMarkup: {
           inline_keyboard: [[{ text: "⏹ Dừng", callback_data: `stop:${thread.threadKey}` }]],
         },
@@ -2564,7 +2746,7 @@ export class TelegramBotService {
         ? DM_PROGRESS_EDIT_THROTTLE_MS
         : GROUP_PROGRESS_EDIT_THROTTLE_MS;
     let lastEditAt = useDraft ? Date.now() : 0;
-    let lastRendered = useDraft ? "⏳ *Đang xếp hàng & khởi chạy trợ lý...*" : "";
+    let lastRendered = useDraft ? initialQueueMarkdown : "";
     let finished = false;
     let editChain = Promise.resolve();
     let pendingFlushTimer: NodeJS.Timeout | null = null;

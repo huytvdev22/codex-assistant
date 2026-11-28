@@ -28,6 +28,7 @@ function createHarness(options = {}) {
   const editedMessages = [];
   const callbackAnswers = [];
   const presenterCallbacks = [];
+  const enqueuedTurns = [];
   let nextMessageId = 10;
 
   const apiClient = {
@@ -74,6 +75,20 @@ function createHarness(options = {}) {
     },
     async interruptByThreadKey() {
       return false;
+    },
+    async enqueueTurn(input) {
+      enqueuedTurns.push(input);
+      return {
+        status: "completed",
+        finalText: "ok",
+        codexThreadId: "t1",
+        turnId: "turn1",
+        model: "gpt-5.3-codex",
+        reasoningEffort: "medium",
+        workedMs: 1,
+        approvalWaitMs: 0,
+        activities: [],
+      };
     },
   };
 
@@ -122,6 +137,7 @@ function createHarness(options = {}) {
     editedMessages,
     callbackAnswers,
     presenterCallbacks,
+    enqueuedTurns,
     allowedChatId: Number(allowedChatId),
     allowedUserId: Number(allowedUserId),
   };
@@ -170,7 +186,7 @@ afterEach(() => {
 });
 
 describe("Telegram /approval", () => {
-  it("hiển thị chế độ mặc định 'ask', đủ 3 lựa chọn, cảnh báo sandbox/hard-deny và giới hạn thực thi runtime hiện tại", async () => {
+  it("hiển thị chế độ mặc định 'ask', đủ 3 lựa chọn, giao diện mobile gọn gàng và nêu rõ giới hạn sandbox/hard-deny/RPC", async () => {
     const h = createHarness();
     try {
       await h.bot.handleUpdate(
@@ -179,14 +195,14 @@ describe("Telegram /approval", () => {
 
       assert.equal(h.sentMessages.length, 1);
       const sent = h.sentMessages[0];
+      assert.ok(sent.textHtml.length < 700, `Menu /approval phải gọn cho mobile (hiện tại ${sent.textHtml.length} ký tự)`);
       assert.match(sent.textHtml, /Ask for approval/);
       assert.match(sent.textHtml, /Approve for me/);
       assert.match(sent.textHtml, /Full access/);
+      assert.match(sent.textHtml, /không phải toàn quyền/i);
       assert.match(sent.textHtml, /sandbox/i);
       assert.match(sent.textHtml, /hard-deny|PathPolicy/i);
-      assert.match(sent.textHtml, /Chính sách duyệt đã chạy ở runtime/);
-      assert.match(sent.textHtml, /vẫn giữ xác nhận thủ công trên Telegram/i);
-      assert.match(sent.textHtml, /applyPatchApproval/);
+      assert.match(sent.textHtml, /hỏi thủ công trên Telegram/i);
 
       const buttons = flattenButtons(sent.replyMarkup);
       const askBtn = buttons.find((b) => b.callback_data.startsWith("apr:s:ask:"));
@@ -230,9 +246,10 @@ describe("Telegram /approval", () => {
       assert.equal(h.callbackAnswers.at(-1).callbackQueryId, "cb-auto");
       assert.match(h.callbackAnswers.at(-1).text, /Approve for me/);
       assert.equal(h.editedMessages.length, 1);
-      assert.match(h.editedMessages[0].textHtml, /Approve for me.*auto/);
+      assert.match(h.editedMessages[0].textHtml, /Đã đặt chế độ duyệt.*Approve for me.*auto/);
+      assert.deepEqual(h.editedMessages[0].replyMarkup, { inline_keyboard: [] });
 
-      // Token cũ sau khi xoay vòng phải bị từ chối
+      // Token cũ sau khi đã chọn xong phải bị từ chối
       await h.bot.handleUpdate(
         makeCallbackUpdate({
           chatId: h.allowedChatId,
@@ -246,8 +263,17 @@ describe("Telegram /approval", () => {
       assert.equal(h.callbackAnswers.at(-1).callbackQueryId, "cb-stale-ask");
       assert.equal(h.callbackAnswers.at(-1).showAlert, true);
 
-      // Lấy token mới từ menu vừa cập nhật để chuyển về ask
-      const freshAskData = flattenButtons(h.editedMessages.at(-1).replyMarkup).find((b) =>
+      // Mở /approval mới để chuyển về ask -> sau khi chọn xong cũng ẩn bàn phím
+      await h.bot.handleUpdate(
+        makeMessageUpdate({
+          chatId: h.allowedChatId,
+          userId: h.allowedUserId,
+          text: "/approval",
+          messageId: 2,
+        }),
+      );
+      const sent2 = h.sentMessages[1];
+      const freshAskData = flattenButtons(sent2.replyMarkup).find((b) =>
         b.callback_data.startsWith("apr:s:ask:"),
       ).callback_data;
 
@@ -256,14 +282,15 @@ describe("Telegram /approval", () => {
           chatId: h.allowedChatId,
           userId: h.allowedUserId,
           data: freshAskData,
-          messageId: sent.messageId,
+          messageId: sent2.messageId,
           cbId: "cb-ask",
         }),
       );
 
       assert.equal(h.approvalModeStore.getMode("tg_user:2002"), "ask");
       assert.equal(h.editedMessages.length, 2);
-      assert.match(h.editedMessages[1].textHtml, /Ask for approval.*ask/);
+      assert.match(h.editedMessages[1].textHtml, /Đã đặt chế độ duyệt.*Ask for approval.*ask/);
+      assert.deepEqual(h.editedMessages[1].replyMarkup, { inline_keyboard: [] });
     } finally {
       h.assistantDb.close();
     }
@@ -294,7 +321,12 @@ describe("Telegram /approval", () => {
 
       assert.equal(h.approvalModeStore.getMode("tg_user:2002"), "ask");
       const confirmEdit = h.editedMessages.at(-1);
+      assert.ok(confirmEdit.textHtml.length < 500, "Xác nhận Full access phải gọn cho mobile");
       assert.match(confirmEdit.textHtml, /Xác nhận bật chế độ Full access/);
+      assert.match(confirmEdit.textHtml, /không phải toàn quyền/i);
+      assert.match(confirmEdit.textHtml, /sandbox/i);
+      assert.match(confirmEdit.textHtml, /hard-deny|PathPolicy/i);
+      assert.match(confirmEdit.textHtml, /hỏi thủ công trên Telegram/i);
       const confirmBtns = flattenButtons(confirmEdit.replyMarkup);
       const cancelData = confirmBtns.find((b) => b.callback_data.startsWith("apr:bk:")).callback_data;
 
@@ -353,7 +385,8 @@ describe("Telegram /approval", () => {
       );
 
       assert.equal(h.approvalModeStore.getMode("tg_user:2002"), "full");
-      assert.match(h.editedMessages.at(-1).textHtml, /Full access.*full/);
+      assert.match(h.editedMessages.at(-1).textHtml, /Đã đặt chế độ duyệt.*Full access.*full/);
+      assert.deepEqual(h.editedMessages.at(-1).replyMarkup, { inline_keyboard: [] });
     } finally {
       h.assistantDb.close();
     }
@@ -439,16 +472,25 @@ describe("Telegram /approval", () => {
       );
       assert.equal(h.approvalModeStore.getMode("tg_user:2002"), "full");
 
-      // Đổi về ask rồi replay lại confirmData cũ -> phải bị từ chối
-      const secondAskData = flattenButtons(h.editedMessages.at(-1).replyMarkup).find((b) =>
+      // Mở /approval mới để đổi về ask rồi replay lại confirmData cũ -> phải bị từ chối
+      await h.bot.handleUpdate(
+        makeMessageUpdate({
+          chatId: h.allowedChatId,
+          userId: h.allowedUserId,
+          text: "/approval",
+          messageId: 3,
+        }),
+      );
+      const thirdSent = h.sentMessages[2];
+      const thirdAskData = flattenButtons(thirdSent.replyMarkup).find((b) =>
         b.callback_data.startsWith("apr:s:ask:"),
       ).callback_data;
       await h.bot.handleUpdate(
         makeCallbackUpdate({
           chatId: h.allowedChatId,
           userId: h.allowedUserId,
-          data: secondAskData,
-          messageId: secondSent.messageId,
+          data: thirdAskData,
+          messageId: thirdSent.messageId,
           cbId: "cb-reset-ask",
         }),
       );
@@ -502,6 +544,92 @@ describe("Telegram /approval", () => {
       );
       assert.equal(h.sentMessages.length, 1);
       assert.match(h.sentMessages[0].textHtml, /Trạng thái Trợ lý/);
+      assert.match(h.sentMessages[0].textHtml, /Chế độ duyệt:.*Ask for approval.*ask/);
+
+      h.approvalModeStore.setMode("auto", "tg_user:2002");
+      await h.bot.handleUpdate(
+        makeMessageUpdate({
+          chatId: h.allowedChatId,
+          userId: h.allowedUserId,
+          text: "/status",
+          messageId: 4,
+        }),
+      );
+      assert.equal(h.sentMessages.length, 2);
+      assert.match(h.sentMessages[1].textHtml, /Chế độ duyệt:.*Approve for me.*auto/);
+    } finally {
+      h.assistantDb.close();
+    }
+  });
+
+  it("hỗ trợ alias /approve và /approve@botusername tương đương /approval", async () => {
+    const h = createHarness({ allowedChatId: "-100777", allowedUserId: "2002" });
+    try {
+      await h.bot.handleUpdate(
+        makeMessageUpdate({
+          chatId: -100777,
+          userId: 2002,
+          text: "/approve",
+          messageId: 21,
+        }),
+      );
+      assert.equal(h.sentMessages.length, 1);
+      assert.match(h.sentMessages[0].textHtml, /Chế độ duyệt/);
+
+      await h.bot.handleUpdate(
+        makeMessageUpdate({
+          chatId: -100777,
+          userId: 2002,
+          text: "/approve@TEST_BOT",
+          messageId: 22,
+        }),
+      );
+      assert.equal(h.sentMessages.length, 2);
+      assert.match(h.sentMessages[1].textHtml, /Chế độ duyệt/);
+      assert.equal(h.enqueuedTurns.length, 0);
+    } finally {
+      h.assistantDb.close();
+    }
+  });
+
+  it("hỗ trợ /approval@botusername đúng ủy quyền và bỏ qua mention bot khác", async () => {
+    const h = createHarness({ allowedChatId: "-100777", allowedUserId: "2002" });
+    try {
+      // Unauthorized user gửi /approval@test_bot -> bị chặn
+      await h.bot.handleUpdate(
+        makeMessageUpdate({
+          chatId: -100777,
+          userId: 9999,
+          text: "/approval@test_bot",
+          messageId: 11,
+        }),
+      );
+      assert.equal(h.sentMessages.length, 0);
+
+      // Authorized user gửi /approval@other_bot -> bỏ qua, không mở menu và không đẩy sang AI turn
+      await h.bot.handleUpdate(
+        makeMessageUpdate({
+          chatId: -100777,
+          userId: 2002,
+          text: "/approval@other_bot",
+          messageId: 12,
+        }),
+      );
+      assert.equal(h.sentMessages.length, 0);
+      assert.equal(h.enqueuedTurns.length, 0);
+
+      // Authorized user gửi /approval@TEST_BOT -> mở menu bình thường
+      await h.bot.handleUpdate(
+        makeMessageUpdate({
+          chatId: -100777,
+          userId: 2002,
+          text: "/approval@TEST_BOT",
+          messageId: 13,
+        }),
+      );
+      assert.equal(h.sentMessages.length, 1);
+      assert.match(h.sentMessages[0].textHtml, /Chế độ duyệt/);
+      assert.equal(h.enqueuedTurns.length, 0);
     } finally {
       h.assistantDb.close();
     }

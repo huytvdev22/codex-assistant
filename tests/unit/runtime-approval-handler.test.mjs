@@ -517,4 +517,214 @@ describe("runtime-approval-handler", () => {
       }
     }
   });
+
+  it("phân tầng tự động cấp quyền item/permissions/requestApproval theo ask / auto / full và vẫn chặn ngoại lệ", async () => {
+    const env = createTestEnv();
+    try {
+      const allowedRootDir = path.join(env.paths.homeDir, "Documents");
+      fs.mkdirSync(allowedRootDir, { recursive: true });
+      const realAllowedRoot = fs.realpathSync(allowedRootDir);
+      const realWorkspaceDir = fs.realpathSync(env.paths.workspaceDir);
+      const workspaceSubDir = path.join(realWorkspaceDir, "src");
+      fs.mkdirSync(workspaceSubDir, { recursive: true });
+
+      const userKey = buildApprovalUserScopeKey("user-1");
+
+      const workspaceWriteReq = {
+        id: "perm-ws-write",
+        method: "item/permissions/requestApproval",
+        params: {
+          threadId: "ct-1",
+          turnId: "turn-1",
+          cwd: realWorkspaceDir,
+          permissions: {
+            network: null,
+            fileSystem: {
+              read: null,
+              write: [workspaceSubDir],
+            },
+          },
+        },
+      };
+
+      const allowedRootReadReq = {
+        id: "perm-ar-read",
+        method: "item/permissions/requestApproval",
+        params: {
+          threadId: "ct-1",
+          turnId: "turn-1",
+          cwd: realWorkspaceDir,
+          permissions: {
+            network: null,
+            fileSystem: {
+              read: [realAllowedRoot],
+              write: null,
+            },
+          },
+        },
+      };
+
+      const allowedRootWriteReq = {
+        id: "perm-ar-write",
+        method: "item/permissions/requestApproval",
+        params: {
+          threadId: "ct-1",
+          turnId: "turn-1",
+          cwd: realWorkspaceDir,
+          permissions: {
+            network: null,
+            fileSystem: {
+              read: [realAllowedRoot],
+              write: [realAllowedRoot],
+            },
+          },
+        },
+      };
+
+      // 1. Mode ask: tất cả đều hỏi thủ công
+      env.approvalModeStore.setMode("ask", userKey);
+      for (const req of [workspaceWriteReq, allowedRootReadReq, allowedRootWriteReq]) {
+        const res = await handleRuntimeServerRequest(env, req, env.thread, {
+          exactTurnMatched: true,
+          userId: "user-1",
+        });
+        assert.equal(res.decision, "require_approval");
+      }
+      assert.equal(env.manualCalls.length, 3);
+      assert.equal(env.rpcResponses.length, 0);
+
+      // 2. Mode auto: tự cấp quyền đọc và ghi workspace theo turn; vẫn hỏi khi ghi Allowed Roots
+      env.approvalModeStore.setMode("auto", userKey);
+      const autoWsRes = await handleRuntimeServerRequest(env, workspaceWriteReq, env.thread, {
+        exactTurnMatched: true,
+        userId: "user-1",
+      });
+      assert.equal(autoWsRes.decision, "allow");
+
+      const autoArReadRes = await handleRuntimeServerRequest(env, allowedRootReadReq, env.thread, {
+        exactTurnMatched: true,
+        userId: "user-1",
+      });
+      assert.equal(autoArReadRes.decision, "allow");
+
+      const autoArWriteRes = await handleRuntimeServerRequest(env, allowedRootWriteReq, env.thread, {
+        exactTurnMatched: true,
+        userId: "user-1",
+      });
+      assert.equal(autoArWriteRes.decision, "require_approval");
+
+      // 3. Mode full: tự cấp thêm quyền ghi Allowed Roots theo turn
+      env.approvalModeStore.setMode("full", userKey);
+      const fullArWriteRes = await handleRuntimeServerRequest(env, allowedRootWriteReq, env.thread, {
+        exactTurnMatched: true,
+        userId: "user-1",
+      });
+      assert.equal(fullArWriteRes.decision, "allow");
+      const lastRpc = env.rpcResponses.at(-1);
+      assert.deepEqual(lastRpc, {
+        id: "perm-ar-write",
+        result: {
+          permissions: allowedRootWriteReq.params.permissions,
+          scope: "turn",
+        },
+      });
+
+      // 4. Symlink alias, key lạ hoặc thiếu exactTurnMatched -> fail-closed hỏi thủ công ở cả full
+      const symlinkSrc = path.join(realWorkspaceDir, "src-link");
+      fs.symlinkSync(workspaceSubDir, symlinkSrc);
+      const symlinkAliasReq = {
+        id: "perm-symlink-alias",
+        method: "item/permissions/requestApproval",
+        params: {
+          threadId: "ct-1",
+          turnId: "turn-1",
+          permissions: {
+            network: null,
+            fileSystem: { read: [symlinkSrc], write: null },
+          },
+        },
+      };
+      const unknownKeyReq = {
+        id: "perm-extra-key",
+        method: "item/permissions/requestApproval",
+        params: {
+          threadId: "ct-1",
+          turnId: "turn-1",
+          permissions: {
+            network: null,
+            clipboard: true,
+            fileSystem: { read: [workspaceSubDir], write: null },
+          },
+        },
+      };
+      assert.equal(
+        (
+          await handleRuntimeServerRequest(env, symlinkAliasReq, env.thread, {
+            exactTurnMatched: true,
+            userId: "user-1",
+          })
+        ).decision,
+        "require_approval",
+      );
+      assert.equal(
+        (
+          await handleRuntimeServerRequest(env, unknownKeyReq, env.thread, {
+            exactTurnMatched: true,
+            userId: "user-1",
+          })
+        ).decision,
+        "require_approval",
+      );
+      assert.equal(
+        (
+          await handleRuntimeServerRequest(env, allowedRootWriteReq, env.thread, {
+            exactTurnMatched: false,
+            userId: "user-1",
+          })
+        ).decision,
+        "require_approval",
+      );
+
+      // 5. Đường dẫn ngoài vùng cho phép hoặc cwd thuộc Hard Denylist -> tự động deny ở mọi chế độ
+      const outsidePathRes = await handleRuntimeServerRequest(
+        env,
+        {
+          id: "perm-outside",
+          method: "item/permissions/requestApproval",
+          params: {
+            threadId: "ct-1",
+            turnId: "turn-1",
+            permissions: {
+              network: null,
+              fileSystem: { read: ["/tmp/outside-not-allowed"], write: null },
+            },
+          },
+        },
+        env.thread,
+        { exactTurnMatched: true, userId: "user-1" },
+      );
+      assert.equal(outsidePathRes.decision, "deny");
+      const denyCwdRes = await handleRuntimeServerRequest(
+        env,
+        {
+          id: "perm-deny-cwd",
+          method: "item/permissions/requestApproval",
+          params: {
+            threadId: "ct-1",
+            turnId: "turn-1",
+            cwd: path.join(env.paths.homeDir, ".ssh"),
+            permissions: {
+              network: null,
+              fileSystem: { read: [workspaceSubDir], write: null },
+            },
+          },
+        },
+        env.thread,
+        { exactTurnMatched: true, userId: "user-1" },
+      );
+      assert.equal(denyCwdRes.decision, "deny");
+    } finally {
+      env.assistantDb.close();
+    }
+  });
 });

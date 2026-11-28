@@ -17,6 +17,15 @@ export interface TelegramApiResult<T = unknown> {
   result?: T;
 }
 
+export type TelegramBotCommandScope =
+  | { type: "default" }
+  | { type: "all_private_chats" }
+  | { type: "all_group_chats" }
+  | { type: "all_chat_administrators" }
+  | { type: "chat"; chat_id: string | number }
+  | { type: "chat_administrators"; chat_id: string | number }
+  | { type: "chat_member"; chat_id: string | number; user_id: number };
+
 export function escapeTelegramHtml(text: string): string {
   return String(text || "")
     .replace(/&/g, "&amp;")
@@ -91,8 +100,10 @@ export class TelegramApiClient {
         parsed = null;
       }
 
-      if (!res.ok || (parsed && parsed.ok === false)) {
-        const desc = parsed?.description || `HTTP ${res.status}`;
+      if (!res.ok || !parsed || parsed.ok !== true) {
+        const desc =
+          parsed?.description ||
+          (!parsed ? `Phản hồi Telegram API không hợp lệ (HTTP ${res.status})` : `HTTP ${res.status}`);
         return {
           ok: false,
           statusCode: res.status,
@@ -126,7 +137,7 @@ export class TelegramApiClient {
   async setMyCommands(
     botToken: string,
     commands: Array<{ command: string; description: string }>,
-    scope?: { type: string; chat_id?: string | number; user_id?: number },
+    scope?: TelegramBotCommandScope,
   ): Promise<TelegramApiResult<boolean>> {
     const payload: Record<string, unknown> = { commands };
     if (scope) {

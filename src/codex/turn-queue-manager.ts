@@ -1,6 +1,12 @@
 import { inferProviderFromSlug, type CodexHomeSynchronizer } from "../config/codex-home-sync.js";
 import type { AssistantPaths } from "../config/paths.js";
 import type { SettingsStore } from "../config/settings-store.js";
+import {
+  buildApprovalUserScopeKey,
+  DEFAULT_APPROVAL_MODE,
+  type ApprovalMode,
+  type ApprovalModeStore,
+} from "../db/approval-mode-store.js";
 import type { AuditStore } from "../db/audit-store.js";
 import type { ThreadRecord, ThreadStore } from "../db/thread-store.js";
 import type { MemoryLoader } from "../memory/memory-loader.js";
@@ -88,6 +94,11 @@ interface ActiveTurnState {
   resolve: (result: TurnExecutionResult) => void;
 }
 
+interface QueuedTurnEntry {
+  cancelled: boolean;
+  cancel: () => void;
+}
+
 export const TIERED_APPROVAL_POLICY: v2.AskForApproval = {
   granular: {
     sandbox_approval: true,
@@ -97,6 +108,27 @@ export const TIERED_APPROVAL_POLICY: v2.AskForApproval = {
     mcp_elicitations: true,
   },
 };
+
+export const AUTO_SANDBOX_APPROVAL_POLICY: v2.AskForApproval = {
+  granular: {
+    sandbox_approval: true,
+    rules: false,
+    skill_approval: false,
+    request_permissions: true,
+    mcp_elicitations: true,
+  },
+};
+
+/**
+ * Ánh xạ ApprovalMode của người dùng sang AskForApproval gửi xuống codex app-server.
+ * Không bao giờ dùng "never" để luôn giữ sandbox & cơ chế kiểm tra PathPolicy ở runtime.
+ */
+export function resolveTurnApprovalPolicy(mode: ApprovalMode): v2.AskForApproval {
+  if (mode === "auto" || mode === "full") {
+    return AUTO_SANDBOX_APPROVAL_POLICY;
+  }
+  return TIERED_APPROVAL_POLICY;
+}
 
 export function buildAssistantSandboxPolicy(workspaceDir: string): v2.SandboxPolicy {
   return {
@@ -113,7 +145,9 @@ export class TurnQueueManager {
   private readonly providerChains = new Map<string, Promise<void>>();
   private readonly activeByCodexKey = new Map<string, ActiveTurnState>();
   private readonly activeByThreadKey = new Map<string, ActiveTurnState>();
+  private readonly queuedTurnsByThreadKey = new Map<string, Set<QueuedTurnEntry>>();
   private readonly codexThreadToKey = new Map<string, string>();
+  private readonly appliedApprovalPolicyByThreadKey = new Map<string, string>();
   private readonly pendingRequestToTurn = new Map<
     string,
     { codexKey: string; startedAt: number }
@@ -135,6 +169,7 @@ export class TurnQueueManager {
     private readonly memoryLoader: MemoryLoader,
     private readonly pathPolicy: PathPolicy,
     private readonly auditStore: AuditStore,
+    private readonly approvalModeStore?: Pick<ApprovalModeStore, "getMode">,
   ) {
     this.client.on("notification", (notif: IncomingServerNotification) => {
       this.handleCodexNotification(notif);
@@ -196,10 +231,25 @@ export class TurnQueueManager {
   }
 
   async interruptByThreadKey(threadKey: string): Promise<boolean> {
+    let handled = false;
+    const queuedSet = this.queuedTurnsByThreadKey.get(threadKey);
+    if (queuedSet && queuedSet.size > 0) {
+      for (const entry of Array.from(queuedSet)) {
+        if (!entry.cancelled) {
+          entry.cancelled = true;
+          entry.cancel();
+          handled = true;
+        }
+      }
+    }
+
     const active = this.activeByThreadKey.get(threadKey);
-    if (!active) return false;
-    await this.client.interruptTurn(active.codexThreadId, active.turnId);
-    return true;
+    if (active) {
+      await this.client.interruptTurn(active.codexThreadId, active.turnId);
+      handled = true;
+    }
+
+    return handled;
   }
 
   async listWorkspaceSkills(forceReload = false): Promise<v2.SkillMetadata[]> {
@@ -262,15 +312,67 @@ export class TurnQueueManager {
     });
     this.threadChains.set(thread.threadKey, threadGate);
 
-    await prevThreadChain;
+    const settings = this.settingsStore.getInternal();
+    const targetModel =
+      thread.modelOverride || this.homeSync.resolveEffectiveModel(settings);
+    const provider = inferProviderFromSlug(targetModel);
+    const fallbackEffort = thread.reasoningEffort ?? settings.gateway.reasoningEffort;
+
+    let cancelQueueWait!: () => void;
+    const cancelPromise = new Promise<"cancelled">((resolve) => {
+      cancelQueueWait = () => resolve("cancelled");
+    });
+    const queueEntry: QueuedTurnEntry = {
+      cancelled: false,
+      cancel: cancelQueueWait,
+    };
+    let threadQueueSet = this.queuedTurnsByThreadKey.get(thread.threadKey);
+    if (!threadQueueSet) {
+      threadQueueSet = new Set();
+      this.queuedTurnsByThreadKey.set(thread.threadKey, threadQueueSet);
+    }
+    threadQueueSet.add(queueEntry);
+
+    const removeQueueEntry = (): void => {
+      const set = this.queuedTurnsByThreadKey.get(thread.threadKey);
+      if (set) {
+        set.delete(queueEntry);
+        if (set.size === 0) {
+          this.queuedTurnsByThreadKey.delete(thread.threadKey);
+        }
+      }
+    };
+
+    const makeCancelledResult = (): TurnExecutionResult => ({
+      status: "interrupted",
+      finalText: "",
+      codexThreadId: thread.codexThreadId ?? "",
+      turnId: "",
+      model: targetModel,
+      reasoningEffort: fallbackEffort,
+      workedMs: 0,
+      approvalWaitMs: 0,
+      activities: [],
+    });
+
+    const threadWaitOutcome = await Promise.race([
+      prevThreadChain.then(() => "ready" as const),
+      cancelPromise,
+    ]);
+    if (threadWaitOutcome === "cancelled" || queueEntry.cancelled) {
+      removeQueueEntry();
+      void prevThreadChain.finally(() => {
+        if (this.threadChains.get(thread.threadKey) === threadGate) {
+          this.threadChains.delete(thread.threadKey);
+        }
+        releaseThread();
+      });
+      return makeCancelledResult();
+    }
 
     try {
-      const settings = this.settingsStore.getInternal();
-      const targetModel =
-        thread.modelOverride || this.homeSync.resolveEffectiveModel(settings);
-      const provider = inferProviderFromSlug(targetModel);
-
       if (provider === "m365-copilot" && !settings.gateway.allowM365Copilot) {
+        removeQueueEntry();
         return {
           status: "failed",
           finalText: "",
@@ -279,7 +381,7 @@ export class TurnQueueManager {
           codexThreadId: thread.codexThreadId ?? "",
           turnId: "",
           model: targetModel,
-          reasoningEffort: thread.reasoningEffort ?? settings.gateway.reasoningEffort,
+          reasoningEffort: fallbackEffort,
           workedMs: 0,
           approvalWaitMs: 0,
           activities: [],
@@ -294,7 +396,23 @@ export class TurnQueueManager {
       });
       this.providerChains.set(provider, providerGate);
 
-      await prevProviderChain;
+      const providerWaitOutcome = await Promise.race([
+        prevProviderChain.then(() => "ready" as const),
+        cancelPromise,
+      ]);
+      if (providerWaitOutcome === "cancelled" || queueEntry.cancelled) {
+        removeQueueEntry();
+        void prevProviderChain.finally(() => {
+          if (this.providerChains.get(provider) === providerGate) {
+            this.providerChains.delete(provider);
+          }
+          releaseProvider();
+        });
+        return makeCancelledResult();
+      }
+
+      removeQueueEntry();
+
       try {
         return await this.runSingleTurn(thread, targetModel, provider, input);
       } finally {
@@ -304,6 +422,7 @@ export class TurnQueueManager {
         releaseProvider();
       }
     } finally {
+      removeQueueEntry();
       if (this.threadChains.get(thread.threadKey) === threadGate) {
         this.threadChains.delete(thread.threadKey);
       }
@@ -327,6 +446,26 @@ export class TurnQueueManager {
     });
 
     const effectiveEffort = thread.reasoningEffort ?? settings.gateway.reasoningEffort;
+    const normalizedUserId =
+      typeof input.userId === "string" && input.userId.trim().length > 0
+        ? input.userId.trim()
+        : null;
+    const expectedUserId = String(settings.telegram.allowedUserId || "").trim();
+    const expectedChats = String(settings.telegram.allowedChatId || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const hasAuthorizedTelegramUser =
+      Boolean(this.approvalModeStore) &&
+      Boolean(normalizedUserId) &&
+      Boolean(expectedUserId) &&
+      normalizedUserId === expectedUserId &&
+      expectedChats.includes(String(input.chatId || "").trim());
+    const effectiveApprovalMode: ApprovalMode = hasAuthorizedTelegramUser
+      ? this.approvalModeStore!.getMode(buildApprovalUserScopeKey(normalizedUserId!))
+      : DEFAULT_APPROVAL_MODE;
+    const effectiveApprovalPolicy = resolveTurnApprovalPolicy(effectiveApprovalMode);
+    const effectivePolicyJson = JSON.stringify(effectiveApprovalPolicy);
 
     let codexThreadId = thread.codexThreadId;
     if (codexThreadId) {
@@ -336,23 +475,28 @@ export class TurnQueueManager {
           model,
           reasoningEffort: effectiveEffort,
           cwd: this.paths.workspaceDir,
-          approvalPolicy: TIERED_APPROVAL_POLICY,
+          approvalPolicy: effectiveApprovalPolicy,
           sandbox: "workspace-write",
           developerInstructions,
         });
         // codex app-server giữ nguyên config cũ nếu thread đã nạp trong bộ nhớ;
-        // cần unsubscribe để ép nạp lại model_reasoning_effort / model mới.
+        // cần unsubscribe để ép nạp lại model_reasoning_effort / model / approvalPolicy mới.
         const effortMismatch =
           resumed.reasoningEffort !== undefined && resumed.reasoningEffort !== effectiveEffort;
         const modelMismatch = Boolean(resumed.model) && resumed.model !== model;
-        if (effortMismatch || modelMismatch) {
+        const prevAppliedPolicy = this.appliedApprovalPolicyByThreadKey.get(thread.threadKey);
+        const policyMismatch =
+          (resumed.approvalPolicy !== undefined &&
+            JSON.stringify(resumed.approvalPolicy) !== effectivePolicyJson) ||
+          (prevAppliedPolicy !== undefined && prevAppliedPolicy !== effectivePolicyJson);
+        if (effortMismatch || modelMismatch || policyMismatch) {
           await this.client.unsubscribeThread(codexThreadId);
           resumed = await this.client.resumeThread({
             threadId: codexThreadId,
             model,
             reasoningEffort: effectiveEffort,
             cwd: this.paths.workspaceDir,
-            approvalPolicy: TIERED_APPROVAL_POLICY,
+            approvalPolicy: effectiveApprovalPolicy,
             sandbox: "workspace-write",
             developerInstructions,
           });
@@ -368,7 +512,7 @@ export class TurnQueueManager {
         model,
         reasoningEffort: effectiveEffort,
         cwd: this.paths.workspaceDir,
-        approvalPolicy: TIERED_APPROVAL_POLICY,
+        approvalPolicy: effectiveApprovalPolicy,
         sandbox: "workspace-write",
         developerInstructions,
       });
@@ -377,6 +521,7 @@ export class TurnQueueManager {
     }
 
     this.codexThreadToKey.set(codexThreadId, thread.threadKey);
+    this.appliedApprovalPolicyByThreadKey.set(thread.threadKey, effectivePolicyJson);
 
     const userInputs: v2.UserInput[] = [];
     if (input.promptText.trim()) {
@@ -420,14 +565,9 @@ export class TurnQueueManager {
       cwd: this.paths.workspaceDir,
       model,
       effort: effectiveEffort,
-      approvalPolicy: TIERED_APPROVAL_POLICY,
+      approvalPolicy: effectiveApprovalPolicy,
       sandboxPolicy: buildAssistantSandboxPolicy(this.paths.workspaceDir),
     });
-
-    const normalizedUserId =
-      typeof input.userId === "string" && input.userId.trim().length > 0
-        ? input.userId.trim()
-        : null;
 
     return await new Promise<TurnExecutionResult>((resolve) => {
       const state: ActiveTurnState = {

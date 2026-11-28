@@ -305,11 +305,17 @@ export class CodexAppServerClient extends EventEmitter {
     approvalPolicy: v2.AskForApproval;
     sandbox: "read-only" | "workspace-write" | "danger-full-access";
     developerInstructions?: string;
-  }): Promise<{ threadId: string; model: string; reasoningEffort?: string | null }> {
+  }): Promise<{
+    threadId: string;
+    model: string;
+    reasoningEffort?: string | null;
+    approvalPolicy?: v2.AskForApproval;
+  }> {
     const res = await this.request<{
       thread: { id: string };
       model: string;
       reasoningEffort?: string | null;
+      approvalPolicy?: v2.AskForApproval;
     }>("thread/resume", {
       threadId: params.threadId,
       model: params.model ?? null,
@@ -326,6 +332,7 @@ export class CodexAppServerClient extends EventEmitter {
       threadId: res.thread.id,
       model: res.model,
       ...(res.reasoningEffort !== undefined ? { reasoningEffort: res.reasoningEffort } : {}),
+      ...(res.approvalPolicy !== undefined ? { approvalPolicy: res.approvalPolicy } : {}),
     };
   }
 

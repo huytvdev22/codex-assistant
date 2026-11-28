@@ -58,41 +58,121 @@ function extractCommandString(value: unknown): string | undefined {
   return undefined;
 }
 
-function collectPermissionPaths(params: Record<string, unknown>): string[] {
-  const paths: string[] = [];
-  const cwd = extractNonEmptyString(params.cwd);
-  if (cwd) paths.push(cwd);
+interface CollectedPermissions {
+  cwd?: string;
+  targetPaths: string[];
+  hasWrite: boolean;
+  hasNetwork: boolean;
+  hasUnknownOrMalformed: boolean;
+}
 
-  const permissions = params.permissions;
-  if (!permissions || typeof permissions !== "object" || Array.isArray(permissions)) {
-    return paths;
+function collectPermissionDetails(params: Record<string, unknown>): CollectedPermissions {
+  const cwd = extractNonEmptyString(params.cwd);
+  const rawPerms = params.permissions;
+  if (!rawPerms || typeof rawPerms !== "object" || Array.isArray(rawPerms)) {
+    return {
+      ...(cwd ? { cwd } : {}),
+      targetPaths: [],
+      hasWrite: false,
+      hasNetwork: false,
+      hasUnknownOrMalformed: true,
+    };
   }
-  const fsPerms = (permissions as Record<string, unknown>).fileSystem;
-  if (!fsPerms || typeof fsPerms !== "object" || Array.isArray(fsPerms)) {
-    return paths;
+
+  const permRecord = rawPerms as Record<string, unknown>;
+  let hasUnknownOrMalformed = false;
+  for (const [key, val] of Object.entries(permRecord)) {
+    if (key !== "network" && key !== "fileSystem" && val !== null && val !== undefined) {
+      hasUnknownOrMalformed = true;
+    }
+  }
+
+  const hasNetwork = Boolean(permRecord.network);
+  const fsPerms = permRecord.fileSystem;
+  if (fsPerms === null || fsPerms === undefined) {
+    return {
+      ...(cwd ? { cwd } : {}),
+      targetPaths: [],
+      hasWrite: false,
+      hasNetwork,
+      hasUnknownOrMalformed: true,
+    };
+  }
+  if (typeof fsPerms !== "object" || Array.isArray(fsPerms)) {
+    return {
+      ...(cwd ? { cwd } : {}),
+      targetPaths: [],
+      hasWrite: false,
+      hasNetwork,
+      hasUnknownOrMalformed: true,
+    };
   }
 
   const fsRecord = fsPerms as Record<string, unknown>;
+  for (const [key, val] of Object.entries(fsRecord)) {
+    if (key !== "read" && key !== "write" && key !== "entries" && val !== null && val !== undefined) {
+      hasUnknownOrMalformed = true;
+    }
+  }
+
+  const targetPaths: string[] = [];
+  const seen = new Set<string>();
+  const addTarget = (rawPath: unknown): void => {
+    const s = extractNonEmptyString(rawPath);
+    if (!s) {
+      hasUnknownOrMalformed = true;
+      return;
+    }
+    if (!seen.has(s)) {
+      seen.add(s);
+      targetPaths.push(s);
+    }
+  };
+
+  let hasWrite = false;
   for (const key of ["read", "write"] as const) {
     const list = fsRecord[key];
-    if (Array.isArray(list)) {
-      for (const item of list) {
-        const s = extractNonEmptyString(item);
-        if (s) paths.push(s);
+    if (list === null || list === undefined) continue;
+    if (!Array.isArray(list)) {
+      hasUnknownOrMalformed = true;
+      continue;
+    }
+    if (key === "write" && list.length > 0) {
+      hasWrite = true;
+    }
+    for (const item of list) {
+      addTarget(item);
+    }
+  }
+
+  if (fsRecord.entries !== null && fsRecord.entries !== undefined) {
+    if (!Array.isArray(fsRecord.entries)) {
+      hasUnknownOrMalformed = true;
+    } else {
+      for (const entry of fsRecord.entries) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          hasUnknownOrMalformed = true;
+          continue;
+        }
+        const entryRec = entry as Record<string, unknown>;
+        addTarget(entryRec.path);
+        const access = extractNonEmptyString(entryRec.access)?.toLowerCase();
+        if (entryRec.write === true || (access && access !== "read")) {
+          hasWrite = true;
+        } else if (entryRec.write === undefined && !access && entryRec.read !== true) {
+          hasWrite = true;
+        }
       }
     }
   }
 
-  if (Array.isArray(fsRecord.entries)) {
-    for (const entry of fsRecord.entries) {
-      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
-        const p = extractNonEmptyString((entry as Record<string, unknown>).path);
-        if (p) paths.push(p);
-      }
-    }
-  }
-
-  return paths;
+  return {
+    ...(cwd ? { cwd } : {}),
+    targetPaths,
+    hasWrite,
+    hasNetwork,
+    hasUnknownOrMalformed,
+  };
 }
 
 function collectApplyPatchTargets(params: Record<string, unknown>): {
@@ -269,19 +349,59 @@ export function buildServerRequestPolicyInput(
   }
 
   if (req.method === "item/permissions/requestApproval") {
-    const permPaths = collectPermissionPaths(params);
-    const pathChecks = permPaths.map((p) => pathPolicy.checkPath(p));
-    const permissions =
-      params.permissions && typeof params.permissions === "object" && !Array.isArray(params.permissions)
-        ? (params.permissions as Record<string, unknown>)
-        : null;
+    const details = collectPermissionDetails(params);
+    const targetChecks = details.targetPaths.map((p) => pathPolicy.checkPath(p));
+    const deniedChecks: PathCheckResult[] = [];
 
+    if (details.cwd) {
+      const cwdCheck = pathPolicy.checkPath(details.cwd);
+      if (cwdCheck.tier === "denied" || !cwdCheck.allowed) {
+        deniedChecks.push(cwdCheck);
+      }
+    }
+    for (const check of targetChecks) {
+      if (check.tier === "denied" || !check.allowed) {
+        deniedChecks.push(check);
+      }
+    }
+
+    // Mọi đường dẫn bị PathPolicy từ chối hoặc thuộc Hard Denylist đều tự động deny ở mọi chế độ.
+    if (deniedChecks.length > 0) {
+      return {
+        mode,
+        actionType: req.method,
+        pathChecks: deniedChecks,
+        networkAccess: details.hasNetwork,
+      };
+    }
+
+    if (details.hasNetwork) {
+      return {
+        mode,
+        actionType: req.method,
+        ...(details.targetPaths.length > 0 ? { targetPaths: details.targetPaths } : {}),
+        ...(targetChecks.length > 0 ? { pathChecks: targetChecks } : {}),
+        networkAccess: true,
+        sandboxEscalation: true,
+      };
+    }
+
+    if (details.hasUnknownOrMalformed || details.targetPaths.length === 0) {
+      return {
+        mode,
+        actionType: req.method,
+        sandboxEscalation: true,
+      };
+    }
+
+    // Chỉ xét tự động duyệt khi tất cả đường dẫn fileSystem đã được PathPolicy xác thực 1-1:
+    // - Chỉ đọc (read_only): cho phép ở auto/full
+    // - Có ghi (write): workspace_write cho phép ở auto/full; allowed_root_write chỉ cho phép ở full
     return {
       mode,
-      actionType: req.method,
-      ...(pathChecks.length > 0 ? { pathChecks } : {}),
-      networkAccess: Boolean(permissions?.network),
-      sandboxEscalation: true,
+      actionType: details.hasWrite ? "file_change" : "read_file",
+      targetPaths: details.targetPaths,
+      pathChecks: targetChecks,
     };
   }
 

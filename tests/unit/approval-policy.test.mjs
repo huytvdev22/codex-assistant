@@ -27,6 +27,7 @@ describe("evaluateApprovalPolicy", () => {
       mode: "ask",
       actionType: "read_file",
       pathChecks: [WORKSPACE_ALLOW],
+      targetPaths: [WORKSPACE_ALLOW.resolvedPath],
     });
     assert.equal(readRes.decision, "require_approval");
 
@@ -48,6 +49,7 @@ describe("evaluateApprovalPolicy", () => {
         mode: "auto",
         actionType: "read_file",
         pathChecks: [WORKSPACE_ALLOW],
+        targetPaths: [WORKSPACE_ALLOW.resolvedPath],
       }).decision,
       "allow",
     );
@@ -81,6 +83,7 @@ describe("evaluateApprovalPolicy", () => {
         mode: "auto",
         actionType: "file_change",
         pathChecks: [ALLOWED_ROOT_ALLOW],
+        targetPaths: [ALLOWED_ROOT_ALLOW.resolvedPath],
       }).decision,
       "require_approval",
     );
@@ -105,6 +108,7 @@ describe("evaluateApprovalPolicy", () => {
         mode: "full",
         actionType: "file_change",
         pathChecks: [ALLOWED_ROOT_ALLOW],
+        targetPaths: [ALLOWED_ROOT_ALLOW.resolvedPath],
       }).decision,
       "allow",
     );
@@ -169,6 +173,7 @@ describe("evaluateApprovalPolicy", () => {
         mode: invalidMode,
         actionType: "file_change",
         pathChecks: [WORKSPACE_ALLOW],
+        targetPaths: [WORKSPACE_ALLOW.resolvedPath],
       });
       assert.equal(res.decision, "require_approval");
       assert.equal(res.mode, "ask");
@@ -285,5 +290,200 @@ describe("evaluateApprovalPolicy", () => {
       assert.equal(hardDenyCmd.decision, "deny");
       assert.equal(hardDenyCmd.category, "hard_deny_path");
     }
+  });
+
+  it("ưu tiên từ chối hard_deny_path trước bằng chứng đường dẫn sai định dạng hoặc không đầy đủ", () => {
+    const malformedBeforeDeniedCases = [
+      {
+        actionType: "file_change",
+        pathChecks: [null, HARD_DENY],
+      },
+      {
+        actionType: "read_file",
+        pathChecks: [{ allowed: true, tier: "workspace", resolvedPath: "" }, HARD_DENY],
+      },
+      {
+        actionType: "file_change",
+        pathChecks: [WORKSPACE_ALLOW, HARD_DENY],
+        targetPaths: [],
+      },
+      {
+        actionType: "file_change",
+        pathChecks: [WORKSPACE_ALLOW, HARD_DENY],
+        targetPaths: "not-an-array",
+      },
+    ];
+
+    for (const mode of ["ask", "auto", "full"]) {
+      for (const testCase of malformedBeforeDeniedCases) {
+        const res = evaluateApprovalPolicy({ mode, ...testCase });
+        assert.equal(res.decision, "deny");
+        assert.equal(res.category, "hard_deny_path");
+      }
+    }
+  });
+
+  it("không tự động duyệt khi bằng chứng đường dẫn trùng lặp hoặc sai kiểu dữ liệu", () => {
+    const duplicateAndMalformedCases = [
+      {
+        actionType: "file_change",
+        pathChecks: [WORKSPACE_ALLOW, WORKSPACE_ALLOW],
+        targetPaths: [
+          "/Users/test/CodexAssistant/src/a.ts",
+          "/Users/test/CodexAssistant/src/b.ts",
+        ],
+      },
+      {
+        actionType: "read_file",
+        pathChecks: [
+          WORKSPACE_ALLOW,
+          {
+            allowed: true,
+            tier: "workspace",
+            resolvedPath: "/Users/test/CodexAssistant/src/../src/index.ts",
+          },
+        ],
+      },
+      {
+        actionType: "file_change",
+        pathChecks: [WORKSPACE_ALLOW],
+        targetPaths: [
+          "/Users/test/CodexAssistant/src/index.ts",
+          "/Users/test/CodexAssistant/src/index.ts",
+        ],
+      },
+      {
+        actionType: "file_change",
+        pathChecks: "not-an-array",
+      },
+      {
+        actionType: "file_change",
+        pathChecks: [WORKSPACE_ALLOW],
+        targetPaths: "not-an-array",
+      },
+      {
+        actionType: "file_change",
+        pathChecks: [WORKSPACE_ALLOW, [WORKSPACE_ALLOW]],
+      },
+    ];
+
+    for (const mode of ["auto", "full"]) {
+      for (const testCase of duplicateAndMalformedCases) {
+        const res = evaluateApprovalPolicy({ mode, ...testCase });
+        assert.equal(res.decision, "require_approval");
+        assert.equal(res.category, "ambiguous");
+      }
+    }
+  });
+
+  it("yêu cầu targetPaths tường minh cho hành động phụ thuộc đường dẫn và chặn khi thiếu targetPaths", () => {
+    const absentTargetCases = [
+      {
+        actionType: "read_file",
+        pathChecks: [WORKSPACE_ALLOW],
+      },
+      {
+        actionType: "file_change",
+        pathChecks: [WORKSPACE_ALLOW],
+      },
+      {
+        actionType: "command",
+        pathChecks: [WORKSPACE_ALLOW],
+        trustedAction: {
+          trusted: true,
+          category: "workspace_write",
+          source: "internal_tool",
+        },
+      },
+    ];
+
+    for (const mode of ["auto", "full"]) {
+      for (const testCase of absentTargetCases) {
+        const res = evaluateApprovalPolicy({ mode, ...testCase });
+        assert.equal(res.decision, "require_approval");
+        assert.equal(res.category, "ambiguous");
+      }
+    }
+  });
+
+  it("chặn tự động duyệt khi targetPaths lệch cùng số lượng, có check thừa, đường dẫn tương đối hoặc symlink alias", () => {
+    const workspaceAllowSecond = {
+      allowed: true,
+      tier: "workspace",
+      resolvedPath: "/Users/test/CodexAssistant/src/other.ts",
+    };
+
+    const mismatchAndAliasCases = [
+      // Cùng số lượng (1 vs 1) nhưng lệch đường dẫn
+      {
+        actionType: "file_change",
+        pathChecks: [WORKSPACE_ALLOW],
+        targetPaths: ["/Users/test/CodexAssistant/src/other.ts"],
+      },
+      // Cùng số lượng (2 vs 2) nhưng một đường dẫn không khớp
+      {
+        actionType: "file_change",
+        pathChecks: [WORKSPACE_ALLOW, workspaceAllowSecond],
+        targetPaths: [
+          "/Users/test/CodexAssistant/src/index.ts",
+          "/Users/test/CodexAssistant/src/unrelated.ts",
+        ],
+      },
+      // Dư check (extra checks: 2 pathChecks cho 1 targetPath)
+      {
+        actionType: "file_change",
+        pathChecks: [WORKSPACE_ALLOW, workspaceAllowSecond],
+        targetPaths: ["/Users/test/CodexAssistant/src/index.ts"],
+      },
+      // Đường dẫn tương đối không được tự động khớp
+      {
+        actionType: "read_file",
+        pathChecks: [WORKSPACE_ALLOW],
+        targetPaths: ["src/index.ts"],
+      },
+      // Symlink alias (ví dụ /tmp vs /private/tmp) không khớp bảo thủ -> hỏi thủ công
+      {
+        actionType: "file_change",
+        pathChecks: [
+          {
+            allowed: true,
+            tier: "allowed_root",
+            resolvedPath: "/private/tmp/demo/file.txt",
+          },
+        ],
+        targetPaths: ["/tmp/demo/file.txt"],
+      },
+    ];
+
+    for (const mode of ["auto", "full"]) {
+      for (const testCase of mismatchAndAliasCases) {
+        const res = evaluateApprovalPolicy({ mode, ...testCase });
+        assert.equal(res.decision, "require_approval");
+        assert.equal(res.category, "ambiguous");
+      }
+    }
+
+    // Vẫn cho phép khi nhiều đường dẫn khớp 1-1 chính xác sau chuẩn hóa (khác thứ tự)
+    const multiMatchRes = evaluateApprovalPolicy({
+      mode: "auto",
+      actionType: "file_change",
+      pathChecks: [WORKSPACE_ALLOW, workspaceAllowSecond],
+      targetPaths: [
+        "/Users/test/CodexAssistant/src/other.ts",
+        "/Users/test/CodexAssistant/src/../src/index.ts",
+      ],
+    });
+    assert.equal(multiMatchRes.decision, "allow");
+    assert.equal(multiMatchRes.category, "workspace_write");
+
+    // Bằng chứng denied vẫn có ưu tiên cao nhất dù targetPaths lệch
+    const deniedDespiteMismatch = evaluateApprovalPolicy({
+      mode: "full",
+      actionType: "file_change",
+      pathChecks: [WORKSPACE_ALLOW, HARD_DENY],
+      targetPaths: ["/Users/test/CodexAssistant/src/unrelated.ts"],
+    });
+    assert.equal(deniedDespiteMismatch.decision, "deny");
+    assert.equal(deniedDespiteMismatch.category, "hard_deny_path");
   });
 });
