@@ -789,7 +789,7 @@ export const App: React.FC = () => {
                   className={styles.input}
                   value={newRootInput}
                   onChange={(e) => setNewRootInput(e.target.value)}
-                  placeholder="Ví dụ: ~/Projects hoặc /Users/huytv/Documents"
+                  placeholder="Ví dụ: ~/Projects hoặc ~/Documents"
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}

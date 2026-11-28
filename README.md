@@ -89,7 +89,7 @@ codex-chatgpt-web (127.0.0.1:17841) → AI Studio / Gemini / ChatGPT / M365
    ```sh
    npm run install:launchd
    ```
-   Lệnh này đóng gói wrapper `~/Applications/CodexAssistantDaemon.app` và nạp `~/Library/LaunchAgents/com.huytv.codex-assistant.plist`. Nếu dùng `Allowed Roots` như `~/Documents`, `~/Downloads`, `~/Desktop`, hãy cấp quyền **Files and Folders** cho `CodexAssistantDaemon.app` trong *System Settings → Privacy & Security*.
+   Lệnh này đóng gói wrapper `~/Applications/CodexAssistantDaemon.app` và nạp `~/Library/LaunchAgents/com.codex-assistant.daemon.plist`. Nếu dùng `Allowed Roots` như `~/Documents`, `~/Downloads`, `~/Desktop`, hãy cấp quyền **Files and Folders** cho `CodexAssistantDaemon.app` trong *System Settings → Privacy & Security*.
 
 ---
 

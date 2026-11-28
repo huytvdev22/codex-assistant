@@ -12,7 +12,7 @@ const appBundle = path.join(homeDir, "Applications", "CodexAssistantDaemon.app")
 const macOsDir = path.join(appBundle, "Contents", "MacOS");
 const execWrapperPath = path.join(macOsDir, "codex-assistant-daemon");
 const launchAgentsDir = path.join(homeDir, "Library", "LaunchAgents");
-const plistLabel = "com.huytv.codex-assistant";
+const plistLabel = "com.codex-assistant.daemon";
 const plistPath = path.join(launchAgentsDir, `${plistLabel}.plist`);
 
 fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });

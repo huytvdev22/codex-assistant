@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { expandHome, type AssistantPaths } from "./paths.js";
 
@@ -57,7 +58,7 @@ export interface PublicAssistantSettings extends Omit<AssistantSettings, "telegr
   };
 }
 
-export function getDefaultPresetMcpServers(): McpServerEntry[] {
+export function getDefaultPresetMcpServers(homeDir = os.homedir()): McpServerEntry[] {
   return [
     {
       id: "daily-podcast-studio",
@@ -67,7 +68,7 @@ export function getDefaultPresetMcpServers(): McpServerEntry[] {
       preset: true,
       command: "node",
       args: [
-        "/Users/huytv/IdeaProjects/1.dailypodcast-studio/electron/mcp/dps-mcp-server.cjs",
+        path.join(homeDir, "IdeaProjects", "1.dailypodcast-studio", "electron", "mcp", "dps-mcp-server.cjs"),
       ],
     },
     {
@@ -76,7 +77,7 @@ export function getDefaultPresetMcpServers(): McpServerEntry[] {
       description: "Điều khiển giao diện ứng dụng desktop trên máy qua Accessibility tree.",
       enabled: false,
       preset: true,
-      command: "/Users/huytv/.local/bin/agent-desktop",
+      command: path.join(homeDir, ".local", "bin", "agent-desktop"),
       args: ["mcp"],
     },
   ];
@@ -109,7 +110,7 @@ export function createDefaultSettings(paths: AssistantPaths): AssistantSettings 
       autoApproveMcpServers: ["assistant_telegram"],
     },
     mcp: {
-      servers: getDefaultPresetMcpServers(),
+      servers: getDefaultPresetMcpServers(paths.homeDir),
     },
     skills: {
       inheritHostCodexSkills: true,

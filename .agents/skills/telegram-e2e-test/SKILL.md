@@ -25,7 +25,7 @@ Quy trình kiểm thử E2E bot Telegram trên máy cục bộ bằng **Telegram
 
 ## 2. Quy tắc thao tác trên Telegram Web A (`chrome-devtools` MCP)
 
-- **An toàn phạm vi:** Chỉ mở và thao tác trong **`Codex Assistant Hub`** (`#-1006026158968`) hoặc DM **`Codex Personal Assistant`** (`#9198779891`). Tuyệt đối không click vào các cuộc hội thoại cá nhân khác.
+- **An toàn phạm vi:** Chỉ mở và thao tác trong **Supergroup test riêng** (`#-100...`) hoặc **DM của bot test** (`#<bot_chat_id>`). Tuyệt đối không click vào các cuộc hội thoại cá nhân khác.
 - **Chọn topic test:** Nếu không test riêng model `chatgpt/*`, ưu tiên topic dùng `gemini/4-hydrogen` (như `General`) để phản hồi nhanh và tránh khóa hàng đợi của topic khác.
 - **Focus & gửi tin nhắn ổn định:** Tránh dùng `uid` cũ của ô nhập liệu nếu DOM vừa cập nhật. Focus bằng `evaluate_script` rồi gọi `type_text` với `submitKey: "Enter"`:
   ```js

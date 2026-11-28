@@ -12,7 +12,7 @@ import { SettingsStore } from "../../dist/config/settings-store.js";
 test("Live handshake: CodexAppServerClient kết nối thật tới codex app-server 0.171.0 bằng CODEX_HOME tách biệt", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-assistant-live-"));
   const homeDir = path.join(root, "home");
-  const realCatalog = "/Users/huytv/.codex-m365-copilot/catalog.json";
+  const realCatalog = path.join(os.homedir(), ".codex-m365-copilot", "catalog.json");
   fs.mkdirSync(path.join(homeDir, ".codex-m365-copilot"), { recursive: true });
   if (fs.existsSync(realCatalog)) {
     fs.copyFileSync(realCatalog, path.join(homeDir, ".codex-m365-copilot", "catalog.json"));
