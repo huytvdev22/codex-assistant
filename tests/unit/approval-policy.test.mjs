@@ -486,4 +486,97 @@ describe("evaluateApprovalPolicy", () => {
     assert.equal(deniedDespiteMismatch.decision, "deny");
     assert.equal(deniedDespiteMismatch.category, "hard_deny_path");
   });
+
+  it("cho phép duyệt thủ công ssh dùng -i memory/homelab-auth/id_ed25519 nhưng vẫn hard-deny mọi cách đọc/lạm dụng key", () => {
+    const workspaceCwdCheck = {
+      allowed: true,
+      tier: "workspace",
+      resolvedPath: "/Users/test/CodexAssistant",
+    };
+
+    const allowedRelativeWithWorkspaceCwd = [
+      'ssh -i memory/homelab-auth/id_ed25519 -o UserKnownHostsFile=memory/homelab_known_hosts -o StrictHostKeyChecking=yes admin@192.0.2.12 "hostname"',
+      'ssh -i ./memory/homelab-auth/id_ed25519 admin@192.0.2.12 "hostname"',
+    ];
+
+    const allowedExplicitPath = [
+      `/bin/zsh -lc 'ssh -o BatchMode=yes -i ~/CodexAssistant/memory/homelab-auth/id_ed25519 admin@192.0.2.12 "git --version"'`,
+      'ssh -i /Users/test/CodexAssistant/memory/homelab-auth/id_ed25519 admin@192.0.2.12 "dir D:\\\\test\\\\homelab"',
+    ];
+
+    for (const mode of ["ask", "auto", "full"]) {
+      for (const command of allowedRelativeWithWorkspaceCwd) {
+        const res = evaluateApprovalPolicy({
+          mode,
+          actionType: "item/commandExecution/requestApproval",
+          command,
+          pathChecks: [workspaceCwdCheck],
+          sandboxEscalation: true,
+        });
+        assert.equal(res.decision, "require_approval", `Phải hỏi duyệt thủ công cho: ${command}`);
+        assert.equal(res.category, "sandbox_violation");
+      }
+
+      for (const command of allowedExplicitPath) {
+        const res = evaluateApprovalPolicy({
+          mode,
+          actionType: "item/commandExecution/requestApproval",
+          command,
+          pathChecks: [ALLOWED_ROOT_ALLOW],
+          sandboxEscalation: true,
+        });
+        assert.equal(res.decision, "require_approval", `Phải hỏi duyệt thủ công cho: ${command}`);
+        assert.equal(res.category, "sandbox_violation");
+      }
+    }
+
+    const stillDenied = [
+      "cat memory/homelab-auth/id_ed25519",
+      "ssh -i ~/.ssh/id_ed25519 admin@192.0.2.12",
+      'ssh -i memory/homelab-auth/id_ed25519 admin@192.0.2.12 "ls" && cat memory/homelab-auth/id_ed25519',
+      'ssh -o ProxyCommand="cat memory/homelab-auth/id_ed25519" -i memory/homelab-auth/id_ed25519 admin@192.0.2.12',
+      'ssh admin@192.0.2.12 "cat -i memory/homelab-auth/id_ed25519"',
+      `/bin/zsh -lc 'ssh -i memory/homelab-auth/id_ed25519 admin@192.0.2.12' && cat memory/homelab-auth/id_ed25519`,
+      "ssh -i /Users/$(cat${IFS}.ssh/id_rsa)/CodexAssistant/memory/homelab-auth/id_ed25519 admin@192.0.2.12",
+      "ssh -i /Users/`cat${IFS}.env`/CodexAssistant/memory/homelab-auth/id_ed25519 admin@192.0.2.12",
+      'ssh -i "/Users/$USER/CodexAssistant/memory/homelab-auth/id_ed25519" admin@192.0.2.12',
+      "ssh -i /Users/*/CodexAssistant/memory/homelab-auth/id_ed25519 admin@192.0.2.12",
+      "ssh -i memory/homelab-auth/id_ed25519 -i ~/.ssh/id_rsa admin@192.0.2.12",
+    ];
+
+    for (const mode of ["ask", "auto", "full"]) {
+      for (const command of stillDenied) {
+        const res = evaluateApprovalPolicy({
+          mode,
+          actionType: "item/commandExecution/requestApproval",
+          command,
+          pathChecks: [workspaceCwdCheck],
+          sandboxEscalation: true,
+        });
+        assert.equal(res.decision, "deny", `Phải tiếp tục hard-deny cho: ${command}`);
+        assert.equal(res.category, "hard_deny_path");
+      }
+
+      for (const relativeCmd of allowedRelativeWithWorkspaceCwd) {
+        const missingCwdRes = evaluateApprovalPolicy({
+          mode,
+          actionType: "item/commandExecution/requestApproval",
+          command: relativeCmd,
+          sandboxEscalation: true,
+        });
+        assert.equal(missingCwdRes.decision, "deny", "Thiếu cwd workspace thì phải hard-deny relative key path");
+        assert.equal(missingCwdRes.category, "hard_deny_path");
+
+        const outsideWorkspaceRes = evaluateApprovalPolicy({
+          mode,
+          actionType: "item/commandExecution/requestApproval",
+          command: relativeCmd,
+          pathChecks: [ALLOWED_ROOT_ALLOW],
+          sandboxEscalation: true,
+        });
+        assert.equal(outsideWorkspaceRes.decision, "deny", "cwd ngoài workspace thì phải hard-deny relative key path");
+        assert.equal(outsideWorkspaceRes.category, "hard_deny_path");
+      }
+    }
+  });
 });
