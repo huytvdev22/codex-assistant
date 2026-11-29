@@ -110,90 +110,83 @@ export function buildTurnReplyMarkup(
   return { inline_keyboard: [row] };
 }
 
-export function formatLiveProgressMarkdown(
+function formatLiveProgress(
   evt: TurnProgressEvent,
   maxChars: number,
+  mode: "markdown" | "html",
 ): string {
   const activities = evt.activities ?? [];
-  const model = escapeInlineCodeMarkdown(evt.model || "assistant");
-  const effort = escapeInlineCodeMarkdown(evt.reasoningEffort || "medium");
   const elapsed = formatDurationShort(computeLiveWorkedMs(evt));
-  const header = `🧠 \`${model}\` · \`${effort}\` · ⏱ ${elapsed}`;
+  const rawModel = evt.model || "assistant";
+  const rawEffort = evt.reasoningEffort || "medium";
+  const header =
+    mode === "markdown"
+      ? `🧠 \`${escapeInlineCodeMarkdown(rawModel)}\` · \`${escapeInlineCodeMarkdown(rawEffort)}\` · ⏱ ${elapsed}`
+      : `🧠 <code>${escapeTelegramHtml(rawModel)}</code> · <code>${escapeTelegramHtml(rawEffort)}</code> · ⏱ ${escapeTelegramHtml(elapsed)}`;
 
-  const rawText = String(evt.text || "").trim();
   const lines: string[] = [header];
+  const isAnswering =
+    !evt.isExecutingTool &&
+    (evt.type === "delta" || Boolean(String(evt.text || "").trim()));
 
   if (activities.length > 0) {
-    const maxVisible = rawText && !evt.isExecutingTool ? 3 : 6;
+    const maxVisible = 6;
     const hiddenCount = Math.max(0, activities.length - maxVisible);
     const visibleItems = activities.slice(-maxVisible);
     lines.push("");
     if (hiddenCount > 0) {
-      lines.push(`_… (+${hiddenCount} bước trước)_`);
+      lines.push(
+        mode === "markdown"
+          ? `_… (+${hiddenCount} bước trước)_`
+          : `<i>… (+${hiddenCount} bước trước)</i>`,
+      );
     }
     for (const item of visibleItems) {
       const icon = activityIcon(item.status);
-      const label = escapePlainMarkdown(truncateActivityText(item.label, 68));
-      const suffix = formatActivitySuffix(item);
+      const truncated = truncateActivityText(item.label, 68);
+      const label =
+        mode === "markdown"
+          ? escapePlainMarkdown(truncated)
+          : escapeTelegramHtml(truncated);
+      const rawSuffix = formatActivitySuffix(item);
+      const suffix = mode === "markdown" ? rawSuffix : escapeTelegramHtml(rawSuffix);
       lines.push(`${icon} ${label}${suffix}`);
     }
-  } else if (evt.statusLine && (!rawText || evt.isExecutingTool)) {
+  }
+
+  if (isAnswering) {
+    const label = evt.statusLine || "Đang trả lời...";
     lines.push("");
-    lines.push(`⏳ *${escapePlainMarkdown(evt.statusLine)}*`);
+    lines.push(
+      mode === "markdown"
+        ? `✍️ *${escapePlainMarkdown(label)}*`
+        : `✍️ <i>${escapeTelegramHtml(label)}</i>`,
+    );
+  } else if (activities.length === 0 && evt.statusLine) {
+    lines.push("");
+    lines.push(
+      mode === "markdown"
+        ? `⏳ *${escapePlainMarkdown(evt.statusLine)}*`
+        : `⏳ <i>${escapeTelegramHtml(evt.statusLine)}</i>`,
+    );
   }
 
-  if (rawText && !evt.isExecutingTool) {
-    const prefix = `${lines.join("\n")}\n\n`;
-    const budget = Math.max(200, maxChars - prefix.length - 8);
-    const visibleText =
-      rawText.length > budget ? `...\n\n${rawText.slice(-(budget - 8))}` : rawText;
-    return `${prefix}${visibleText} ▌`.slice(0, maxChars + 4);
-  }
+  const limit = mode === "markdown" ? maxChars : Math.min(4000, maxChars);
+  return lines.join("\n").slice(0, limit);
+}
 
-  return lines.join("\n").slice(0, maxChars);
+export function formatLiveProgressMarkdown(
+  evt: TurnProgressEvent,
+  maxChars: number,
+): string {
+  return formatLiveProgress(evt, maxChars, "markdown");
 }
 
 export function formatLiveProgressHtml(
   evt: TurnProgressEvent,
   maxChars: number,
 ): string {
-  const activities = evt.activities ?? [];
-  const model = escapeTelegramHtml(evt.model || "assistant");
-  const effort = escapeTelegramHtml(evt.reasoningEffort || "medium");
-  const elapsed = escapeTelegramHtml(formatDurationShort(computeLiveWorkedMs(evt)));
-  const header = `🧠 <code>${model}</code> · <code>${effort}</code> · ⏱ ${elapsed}`;
-
-  const rawText = String(evt.text || "").trim();
-  const lines: string[] = [header];
-
-  if (activities.length > 0) {
-    const maxVisible = rawText && !evt.isExecutingTool ? 3 : 6;
-    const hiddenCount = Math.max(0, activities.length - maxVisible);
-    const visibleItems = activities.slice(-maxVisible);
-    lines.push("");
-    if (hiddenCount > 0) {
-      lines.push(`<i>… (+${hiddenCount} bước trước)</i>`);
-    }
-    for (const item of visibleItems) {
-      const icon = activityIcon(item.status);
-      const label = escapeTelegramHtml(truncateActivityText(item.label, 68));
-      const suffix = escapeTelegramHtml(formatActivitySuffix(item));
-      lines.push(`${icon} ${label}${suffix}`);
-    }
-  } else if (evt.statusLine && (!rawText || evt.isExecutingTool)) {
-    lines.push("");
-    lines.push(`⏳ <i>${escapeTelegramHtml(evt.statusLine)}</i>`);
-  }
-
-  if (rawText && !evt.isExecutingTool) {
-    const prefix = `${lines.join("\n")}\n\n`;
-    const budget = Math.max(200, maxChars - prefix.length - 16);
-    const visibleText =
-      rawText.length > budget ? `...\n${rawText.slice(-(budget - 8))}` : rawText;
-    return `${prefix}${escapeTelegramHtml(visibleText)} ▌`.slice(0, 4000);
-  }
-
-  return lines.join("\n").slice(0, 4000);
+  return formatLiveProgress(evt, maxChars, "html");
 }
 
 export function renderTurnLogCardHtml(record: TurnLogRecord): {

@@ -136,6 +136,7 @@ test("turn-activity-presenter: format footer, live checklist, expandable card v�
       model: "gpt-5.4",
       reasoningEffort: "medium",
       startedAtMs: Date.now() - 1200,
+      statusLine: "Đang trả lời...",
       text: "Đang tổng hợp kết quả",
       isExecutingTool: false,
       activities,
@@ -143,7 +144,26 @@ test("turn-activity-presenter: format footer, live checklist, expandable card v�
     3500,
   );
   assert.ok(liveHtml.includes("<code>gpt-5.4</code>"));
-  assert.ok(liveHtml.includes("Đang tổng hợp kết quả ▌"));
+  assert.ok(liveHtml.includes("✍️ <i>Đang trả lời...</i>"));
+  assert.equal(liveHtml.includes("Đang tổng hợp kết quả"), false);
+  assert.equal(liveHtml.includes("▌"), false);
+
+  const liveMdDelta = formatLiveProgressMarkdown(
+    {
+      type: "delta",
+      model: "gpt-5.4",
+      reasoningEffort: "medium",
+      startedAtMs: Date.now() - 1200,
+      statusLine: "Đang trả lời...",
+      text: "Nội dung dang dở không được lộ",
+      isExecutingTool: false,
+      activities: [],
+    },
+    4000,
+  );
+  assert.ok(liveMdDelta.includes("✍️ *Đang trả lời...*"));
+  assert.equal(liveMdDelta.includes("Nội dung dang dở"), false);
+  assert.equal(liveMdDelta.includes("▌"), false);
 
   const record = {
     id: 7,

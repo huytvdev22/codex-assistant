@@ -155,13 +155,24 @@ rl.on("line", (line) => {
       return;
     }
     setTimeout(() => {
+      const payload = JSON.stringify({ text, skillNames, imageCount: imagePaths.length, effort });
+      const mid = Math.max(1, Math.floor(payload.length / 2));
       send({
         method: "item/agentMessage/delta",
         params: {
           threadId,
           turnId,
           itemId: "msg_" + turnCounter,
-          delta: JSON.stringify({ text, skillNames, imageCount: imagePaths.length, effort }),
+          delta: payload.slice(0, mid),
+        },
+      });
+      send({
+        method: "item/agentMessage/delta",
+        params: {
+          threadId,
+          turnId,
+          itemId: "msg_" + turnCounter,
+          delta: payload.slice(mid),
         },
       });
       send({
@@ -954,7 +965,7 @@ test("M6: Xóa thẻ duyệt sau khi phê duyệt (fallback 1 dòng) và gửi t
     assert.equal(threadStore.getByKey("777:topic:42")?.codexThreadId, null);
     assert.ok(calls.at(-1).body.text.includes("provider khác"));
 
-    // F. Private DM dùng sendRichMessageDraft để stream và sendRichMessage cho tin nhắn cuối.
+    // F. Private DM không stream draft mà dùng placeholder trạng thái + sendRichMessage cho tin nhắn cuối.
     const beforeDmTurn = calls.length;
     await botService.handleUpdate({
       update_id: 29,
@@ -972,8 +983,22 @@ test("M6: Xóa thẻ duyệt sau khi phê duyệt (fallback 1 dòng) và gửi t
         .find((c) => c.url.endsWith("/sendRichMessage") && c.body.rich_message?.markdown?.includes('"effort"')),
     );
     assert.ok(dmFinalRich);
+    const dmCalls = calls.slice(beforeDmTurn);
+    assert.equal(
+      dmCalls.some((c) => c.url.endsWith("/sendRichMessageDraft")),
+      false,
+    );
     assert.ok(
-      calls.slice(beforeDmTurn).some((c) => c.url.endsWith("/sendRichMessageDraft") && c.body.can_stop === true),
+      dmCalls.some((c) => c.url.endsWith("/sendMessage") && c.body.text?.includes("Đang xếp hàng")),
+    );
+    const dmEdits = dmCalls.filter((c) => c.url.endsWith("/editMessageText"));
+    assert.equal(
+      dmEdits.filter((c) => c.body.text?.includes("Đang trả lời...")).length,
+      1,
+    );
+    assert.equal(
+      dmEdits.some((c) => c.body.text?.includes("kiểm tra DM rich stream")),
+      false,
     );
 
     // Kiểm tra sự kiện stopped_message_generation không làm crash và xử lý an toàn.

@@ -146,7 +146,13 @@ rl.on("line", (line) => {
       process.stdout.write(JSON.stringify({
         jsonrpc: "2.0",
         method: "item/agentMessage/delta",
-        params: { threadId: "thr_1", turnId: "turn_act_2", delta: "Mình đã kiểm tra và thấy lỗi test." }
+        params: { threadId: "thr_1", turnId: "turn_act_2", delta: "Mình đã kiểm tra " }
+      }) + "\\n");
+
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "item/agentMessage/delta",
+        params: { threadId: "thr_1", turnId: "turn_act_2", delta: "và thấy lỗi test." }
       }) + "\\n");
 
       process.stdout.write(JSON.stringify({
@@ -301,13 +307,21 @@ test("M7: Telegram hiển thị live checklist, footer model/thinking/worked, l�
     assert.equal(stored.activities.length, 2);
     assert.ok(stored.workedMs < 2500);
 
-    // Kiểm tra draft stream đã hiển thị checklist trong lúc chạy.
+    // Kiểm tra placeholder đã hiển thị checklist qua editMessageText, không dùng sendRichMessageDraft và không stream chữ dang dở.
+    const draftCalls = calls.filter((c) => c.url.endsWith("/sendRichMessageDraft"));
+    assert.equal(draftCalls.length, 0);
+
+    const progressEdits = calls.filter((c) => c.url.endsWith("/editMessageText"));
     assert.ok(
-      calls.some(
-        (c) =>
-          c.url.endsWith("/sendRichMessageDraft") &&
-          c.body.rich_message?.markdown?.includes("📖 Đọc package.json"),
-      ),
+      progressEdits.some((c) => c.body.text?.includes("📖 Đọc package.json")),
+    );
+    assert.equal(
+      progressEdits.some((c) => c.body.text?.includes("Mình đã kiểm tra")),
+      false,
+    );
+    assert.equal(
+      progressEdits.some((c) => c.body.text?.includes("▌")),
+      false,
     );
 
     // 2. Bấm 📋 Chi tiết -> gửi card <blockquote expandable>.
