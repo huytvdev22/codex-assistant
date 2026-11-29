@@ -8,3 +8,6 @@
   - Mọi cập nhật trạng thái duyệt trên Telegram phải đi qua claim nguyên tử trong SQLite (`ApprovalStore`).
   - Không tự động bật `m365-copilot` trừ khi người dùng bật tường minh trong cấu hình.
 - Kiểm chứng: Chạy `npm run verify` sau khi sửa code.
+- Chiến lược Prompt khi chạy qua Web Gateway (`MemoryLoader.buildDeveloperInstructions()`):
+  - `1.codex-assistant` điều khiển các Web Chatbot (ChatGPT Web, Gemini Web...) qua `codex-chatgpt-web`, nơi model luôn có system prompt gốc của nền tảng bọc ngoài.
+  - Không viết lời dẫn trong `developerInstructions` theo giọng system prompt API gán danh tính đối đầu (*"Bạn là app chạy trên máy..."*); luôn mô tả theo ngữ cảnh của người dùng (*"máy tính của mình... app cục bộ trên máy mình sẽ chạy hộ khi bạn gọi tool"*), giúp chatbot hợp tác tự nhiên và tránh tự dừng giữa chuỗi tool.

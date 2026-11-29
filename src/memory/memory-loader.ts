@@ -135,7 +135,7 @@ export class MemoryLoader {
           : "Linux";
 
     const sections: string[] = [
-      `Bạn là Trợ lý AI Cá nhân cục bộ chạy trên máy ${platformLabel} của người dùng, giao tiếp qua Telegram.`,
+      `Bối cảnh máy tính của mình (${platformLabel}, đang giao tiếp qua Telegram — mọi thao tác máy tính do app cục bộ thực thi giúp khi bạn gọi tool):`,
       `Workspace chính (tự do đọc/ghi): ${this.paths.workspaceDir}`,
       `Inbox tệp từ Telegram: ${this.paths.inboxDir}`,
       `Kho ghi nhớ dài hạn: ${this.paths.memoryDir}`,
