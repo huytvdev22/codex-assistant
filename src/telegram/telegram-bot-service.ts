@@ -65,6 +65,8 @@ const TELEGRAM_CALLBACK_MAX_BYTES = 64;
 const APPROVAL_MENU_TTL_MS = 15 * 60 * 1000;
 const APPROVAL_FULL_CONFIRM_TTL_MS = 5 * 60 * 1000;
 const APPROVAL_SESSION_MAX_ENTRIES = 100;
+const MCP_PROPOSAL_TTL_MS = 10 * 60 * 1000;
+const MCP_PROPOSAL_MAX_ENTRIES = 50;
 const DEFAULT_COMMAND_RETRY_DELAYS_MS = [1000, 2000];
 
 const TELEGRAM_BOT_COMMANDS: Array<{ command: string; description: string }> = [
@@ -359,6 +361,22 @@ export interface PairResult {
   isForumGroup: boolean;
 }
 
+interface PendingMcpProposal {
+  token: string;
+  chatId: string;
+  topicId: number | null;
+  allowedUserId: string;
+  threadKey: string;
+  server: {
+    id: string;
+    name: string;
+    command: string;
+    args: string[];
+    env?: Record<string, string>;
+  };
+  expiresAt: number;
+}
+
 export class TelegramBotService {
   private running = false;
   private loopToken = 0;
@@ -389,6 +407,7 @@ export class TelegramBotService {
       expiresAt: number;
     }
   >();
+  private readonly pendingMcpProposals = new Map<string, PendingMcpProposal>();
   private readonly skillMenuCache = new Map<string, v2.SkillMetadata[]>();
   private readonly limitsSnapshotCache = new Map<
     string,
@@ -451,6 +470,237 @@ export class TelegramBotService {
 
   setApprovalModeStore(store: ApprovalModeStore): void {
     this.approvalModeStore = store;
+  }
+
+  private pruneExpiredMcpProposals(now = Date.now()): void {
+    for (const [k, item] of this.pendingMcpProposals.entries()) {
+      if (item.expiresAt <= now) {
+        this.pendingMcpProposals.delete(k);
+      }
+    }
+    while (this.pendingMcpProposals.size >= MCP_PROPOSAL_MAX_ENTRIES) {
+      const oldestKey = this.pendingMcpProposals.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.pendingMcpProposals.delete(oldestKey);
+    }
+  }
+
+  async submitMcpServerProposal(params: {
+    chatId: string;
+    topicId: number | null;
+    threadKey: string;
+    server: {
+      id: string;
+      name: string;
+      command: string;
+      args: string[];
+      env?: Record<string, string>;
+    };
+  }): Promise<{ ok: true; token: string; message: string } | { ok: false; error: string }> {
+    const settings = this.settingsStore.getInternal();
+    const botToken = settings.telegram.botToken;
+    const allowedUserId = String(settings.telegram.allowedUserId || "").trim();
+    if (!botToken || !allowedUserId) {
+      return {
+        ok: false,
+        error: "Chưa ghép nối Telegram Bot hoặc thiếu allowedUserId để gửi thẻ xác nhận.",
+      };
+    }
+
+    this.pruneExpiredMcpProposals();
+    const token = crypto.randomBytes(8).toString("hex");
+    this.pendingMcpProposals.set(token, {
+      token,
+      chatId: params.chatId,
+      topicId: params.topicId,
+      allowedUserId,
+      threadKey: params.threadKey,
+      server: params.server,
+      expiresAt: Date.now() + MCP_PROPOSAL_TTL_MS,
+    });
+
+    const argsText = params.server.args.length > 0 ? params.server.args.join(" ") : "(không có)";
+    const envKeys = params.server.env ? Object.keys(params.server.env) : [];
+    const lines = [
+      "🔌 <b>Đề xuất thêm MCP Server mới</b>",
+      `• ID: <code>${escapeTelegramHtml(params.server.id)}</code>`,
+      `• Tên: <b>${escapeTelegramHtml(params.server.name)}</b>`,
+      `• Lệnh: <code>${escapeTelegramHtml(params.server.command)}</code>`,
+      `• Tham số: <code>${escapeTelegramHtml(argsText)}</code>`,
+      ...(envKeys.length > 0
+        ? [`• Biến môi trường: <code>${escapeTelegramHtml(envKeys.join(", "))}</code>`]
+        : []),
+      "",
+      "🛡️ <i>MCP mới mặc định yêu cầu duyệt thủ công khi gọi tool. Xác nhận lưu và nạp vào Codex?</i>",
+    ];
+
+    const sent = await this.apiClient.sendMessage({
+      botToken,
+      chatId: params.chatId,
+      topicId: params.topicId,
+      textHtml: lines.join("\n"),
+      replyMarkup: {
+        inline_keyboard: [
+          [
+            { text: "✅ Thêm & Nạp MCP", callback_data: `mcpadd:ok:${token}` },
+            { text: "❌ Hủy", callback_data: `mcpadd:no:${token}` },
+          ],
+        ],
+      },
+    });
+
+    if (!sent.ok) {
+      this.pendingMcpProposals.delete(token);
+      return {
+        ok: false,
+        error: sent.error || "Không gửi được thẻ xác nhận MCP lên Telegram.",
+      };
+    }
+
+    this.markThreadActivity(params.chatId, params.topicId);
+    return {
+      ok: true,
+      token,
+      message: `Đã gửi thẻ xác nhận thêm MCP "${params.server.id}" lên Telegram. Hãy nhắc người dùng bấm "✅ Thêm & Nạp MCP" để kích hoạt.`,
+    };
+  }
+
+  private async handleMcpAddCallback(params: {
+    botToken: string;
+    cbId: string;
+    chatId: string;
+    topicId: number | null;
+    messageId: number | null;
+    userId: string;
+    action: string;
+    token: string;
+  }): Promise<void> {
+    const { botToken, cbId, chatId, topicId, messageId, userId, action, token } = params;
+    if ((action !== "ok" && action !== "no") || !token) {
+      await this.apiClient.answerCallbackQuery({
+        botToken,
+        callbackQueryId: cbId,
+        text: "Thao tác không hợp lệ.",
+      });
+      return;
+    }
+
+    const proposal = this.pendingMcpProposals.get(token);
+    if (!proposal || proposal.expiresAt <= Date.now()) {
+      this.pendingMcpProposals.delete(token);
+      await this.apiClient.answerCallbackQuery({
+        botToken,
+        callbackQueryId: cbId,
+        text: "Yêu cầu thêm MCP đã hết hạn hoặc đã xử lý.",
+      });
+      return;
+    }
+
+    if (
+      proposal.allowedUserId !== userId ||
+      proposal.chatId !== chatId ||
+      proposal.topicId !== topicId
+    ) {
+      await this.apiClient.answerCallbackQuery({
+        botToken,
+        callbackQueryId: cbId,
+        text: "Không đúng người dùng hoặc luồng chat của đề xuất này.",
+      });
+      return;
+    }
+
+    this.pendingMcpProposals.delete(token);
+
+    if (action === "no") {
+      this.auditStore.log({
+        kind: "mcp.proposal_rejected",
+        threadKey: proposal.threadKey,
+        actor: "telegram-user",
+        summary: `Từ chối thêm MCP "${proposal.server.id}"`,
+      });
+      await this.apiClient.answerCallbackQuery({
+        botToken,
+        callbackQueryId: cbId,
+        text: `Đã hủy thêm MCP ${proposal.server.id}.`,
+      });
+      if (messageId) {
+        await this.apiClient.editMessageText({
+          botToken,
+          chatId,
+          messageId,
+          textHtml: `❌ Đã hủy thêm MCP <code>${escapeTelegramHtml(proposal.server.id)}</code>.`,
+          replyMarkup: { inline_keyboard: [] },
+        });
+      }
+      return;
+    }
+
+    const current = this.settingsStore.getInternal();
+    const existingList = current.mcp.servers;
+    const idx = existingList.findIndex((s) => s.id === proposal.server.id);
+    const existingEntry = idx >= 0 ? existingList[idx] : undefined;
+    const nextEntry = {
+      id: proposal.server.id,
+      name: proposal.server.name,
+      description: existingEntry?.description || `MCP server thêm từ Telegram (${proposal.server.command})`,
+      enabled: true,
+      preset: existingEntry?.preset ?? false,
+      command: proposal.server.command,
+      args: proposal.server.args,
+      ...(proposal.server.env && Object.keys(proposal.server.env).length > 0
+        ? { env: proposal.server.env }
+        : {}),
+    };
+    const nextServers =
+      idx >= 0
+        ? existingList.map((s, i) => (i === idx ? nextEntry : s))
+        : [...existingList, nextEntry];
+
+    const updated = this.settingsStore.update({
+      mcp: { servers: nextServers },
+    });
+    this.homeSync.sync(updated);
+
+    let reloadError: string | null = null;
+    try {
+      await this.turnQueue.reloadMcpServers();
+    } catch (error) {
+      reloadError = error instanceof Error ? error.message : String(error);
+    }
+
+    this.auditStore.log({
+      kind: "mcp.added_from_telegram",
+      threadKey: proposal.threadKey,
+      actor: "telegram-user",
+      summary: `Đã thêm và nạp MCP "${proposal.server.id}" từ Telegram`,
+      detail: {
+        id: proposal.server.id,
+        command: proposal.server.command,
+        args: proposal.server.args,
+        reloadError,
+      },
+    });
+
+    await this.apiClient.answerCallbackQuery({
+      botToken,
+      callbackQueryId: cbId,
+      text: reloadError
+        ? `Đã lưu MCP ${proposal.server.id}, nhưng reload báo lỗi.`
+        : `Đã thêm và nạp MCP ${proposal.server.id}.`,
+    });
+
+    if (messageId) {
+      const statusNote = reloadError
+        ? `\n⚠️ <i>Đã lưu cấu hình nhưng reload chưa xong (${escapeTelegramHtml(reloadError)}). Có thể dùng /mcp hoặc /new để kiểm tra.</i>`
+        : "\nℹ️ <i>Có thể kiểm tra bằng /mcp hoặc dùng trực tiếp ở lượt tiếp theo.</i>";
+      await this.apiClient.editMessageText({
+        botToken,
+        chatId,
+        messageId,
+        textHtml: `✅ Đã thêm và nạp MCP <b>${escapeTelegramHtml(proposal.server.name)}</b> (<code>${escapeTelegramHtml(proposal.server.id)}</code>).${statusNote}`,
+        replyMarkup: { inline_keyboard: [] },
+      });
+    }
   }
 
   private saveTurnLogRecord(input: {
@@ -898,6 +1148,21 @@ export class TelegramBotService {
         userId,
         action,
         rest,
+      });
+      return;
+    }
+
+    if (prefix === "mcpadd") {
+      const { chatId, topicId, messageId } = extractChatContext(msg as Record<string, unknown> | undefined);
+      await this.handleMcpAddCallback({
+        botToken,
+        cbId,
+        chatId,
+        topicId,
+        messageId,
+        userId,
+        action,
+        token,
       });
       return;
     }

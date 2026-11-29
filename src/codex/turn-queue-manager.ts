@@ -282,6 +282,10 @@ export class TurnQueueManager {
     return this.fetchMcpServerStatusPages();
   }
 
+  async reloadMcpServers(): Promise<void> {
+    await this.client.reloadMcpServers();
+  }
+
   private async fetchMcpServerStatusPages(threadId?: string): Promise<v2.McpServerStatus[]> {
     const items: v2.McpServerStatus[] = [];
     let cursor: string | null | undefined = undefined;

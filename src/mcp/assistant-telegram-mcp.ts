@@ -52,15 +52,54 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "telegram_propose_mcp_server",
+    description:
+      "Gửi thẻ xác nhận lên Telegram để người dùng phê duyệt thêm hoặc cập nhật một MCP server mới vào cấu hình trợ lý.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        threadToken: {
+          type: "string",
+          description: "Mã threadToken được cung cấp trong developer instructions của phiên này.",
+        },
+        id: {
+          type: "string",
+          description: "Mã định danh server (2-48 ký tự [A-Za-z0-9_-], không trùng assistant_telegram).",
+        },
+        name: {
+          type: "string",
+          description: "Tên hiển thị của MCP server.",
+        },
+        command: {
+          type: "string",
+          description: "Lệnh khởi chạy MCP server (ví dụ node, npx, hoặc đường dẫn binary).",
+        },
+        args: {
+          type: "array",
+          items: { type: "string" },
+          description: "Danh sách tham số dòng lệnh truyền cho command.",
+        },
+        env: {
+          type: "object",
+          additionalProperties: { type: "string" },
+          description: "Biến môi trường bổ sung dạng key-value chuỗi (tùy chọn).",
+        },
+      },
+      required: ["threadToken", "id", "name", "command"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 function writeRpc(payload: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
 }
 
-async function callDaemonAttachment(
-  kind: "document" | "photo",
-  args: Record<string, unknown>,
+async function callDaemonIpc(
+  endpointPath: string,
+  payload: Record<string, unknown>,
+  defaultSuccessMessage: string,
 ): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
   if (!IPC_URL || !IPC_SECRET) {
     return {
@@ -70,18 +109,13 @@ async function callDaemonAttachment(
   }
 
   try {
-    const res = await fetch(`${IPC_URL}/send-attachment`, {
+    const res = await fetch(`${IPC_URL}${endpointPath}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${IPC_SECRET}`,
       },
-      body: JSON.stringify({
-        kind,
-        threadToken: String(args.threadToken || "").trim(),
-        path: String(args.path || "").trim(),
-        caption: typeof args.caption === "string" ? args.caption : "",
-      }),
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(45000),
     });
 
@@ -89,12 +123,12 @@ async function callDaemonAttachment(
     if (!res.ok || !data.ok) {
       return {
         isError: true,
-        content: [{ type: "text", text: data.error || `Lỗi gửi tệp (HTTP ${res.status}).` }],
+        content: [{ type: "text", text: data.error || `Lỗi gọi IPC (HTTP ${res.status}).` }],
       };
     }
 
     return {
-      content: [{ type: "text", text: data.message || "Đã gửi tệp lên Telegram thành công." }],
+      content: [{ type: "text", text: data.message || defaultSuccessMessage }],
     };
   } catch (error) {
     return {
@@ -107,6 +141,41 @@ async function callDaemonAttachment(
       ],
     };
   }
+}
+
+async function callDaemonAttachment(
+  kind: "document" | "photo",
+  args: Record<string, unknown>,
+): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
+  return callDaemonIpc(
+    "/send-attachment",
+    {
+      kind,
+      threadToken: String(args.threadToken || "").trim(),
+      path: String(args.path || "").trim(),
+      caption: typeof args.caption === "string" ? args.caption : "",
+    },
+    "Đã gửi tệp lên Telegram thành công.",
+  );
+}
+
+async function callDaemonProposeMcp(
+  args: Record<string, unknown>,
+): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
+  return callDaemonIpc(
+    "/propose-server",
+    {
+      threadToken: String(args.threadToken || "").trim(),
+      id: String(args.id || "").trim(),
+      name: String(args.name || "").trim(),
+      command: String(args.command || "").trim(),
+      args: Array.isArray(args.args) ? args.args.map((v) => String(v ?? "")) : [],
+      ...(args.env && typeof args.env === "object" && !Array.isArray(args.env)
+        ? { env: args.env }
+        : {}),
+    },
+    "Đã gửi thẻ xác nhận thêm MCP lên Telegram.",
+  );
 }
 
 async function handleFrame(frame: Record<string, unknown>): Promise<void> {
@@ -156,6 +225,11 @@ async function handleFrame(frame: Record<string, unknown>): Promise<void> {
     }
     if (toolName === "telegram_send_photo") {
       const result = await callDaemonAttachment("photo", args);
+      writeRpc({ jsonrpc: "2.0", id, result });
+      return;
+    }
+    if (toolName === "telegram_propose_mcp_server") {
+      const result = await callDaemonProposeMcp(args);
       writeRpc({ jsonrpc: "2.0", id, result });
       return;
     }

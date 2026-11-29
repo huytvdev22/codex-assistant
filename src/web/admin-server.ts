@@ -121,6 +121,11 @@ export class AdminServer {
         return;
       }
 
+      if (method === "POST" && url.pathname === "/internal/mcp/propose-server") {
+        await this.handleInternalProposeMcpServer(req, res);
+        return;
+      }
+
       if (url.pathname.startsWith("/api/")) {
         await this.handleApi(method, url, req, res);
         return;
@@ -225,6 +230,124 @@ export class AdminServer {
       ok: true,
       message: `Đã gửi "${fileName}" lên Telegram thành công.`,
     });
+  }
+
+  private async handleInternalProposeMcpServer(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    if (!this.isInternalAuthorized(req)) {
+      this.sendJson(res, 401, { ok: false, error: "Unauthorized internal MCP call." });
+      return;
+    }
+
+    const body = await this.readJsonBody(req);
+    const threadToken = String(body.threadToken || "").trim();
+    if (!threadToken) {
+      this.sendJson(res, 400, { ok: false, error: "Thiếu threadToken định tuyến Telegram." });
+      return;
+    }
+
+    const thread = this.deps.getTurnQueue().hasActiveTurnForToken(threadToken);
+    if (!thread) {
+      this.sendJson(res, 403, {
+        ok: false,
+        error: "threadToken không hợp lệ hoặc luồng hiện không có lượt đang chạy.",
+      });
+      return;
+    }
+
+    const id = String(body.id || "").trim();
+    if (!/^[A-Za-z0-9_-]{2,48}$/.test(id) || id.toLowerCase() === "assistant_telegram") {
+      this.sendJson(res, 400, {
+        ok: false,
+        error: "Mã MCP server không hợp lệ (chỉ dùng 2-48 ký tự [A-Za-z0-9_-] và khác assistant_telegram).",
+      });
+      return;
+    }
+
+    const name = String(body.name || "").trim().slice(0, 80);
+    const command = String(body.command || "").trim();
+    if (!name || !command || /[\r\n\0]/.test(command)) {
+      this.sendJson(res, 400, {
+        ok: false,
+        error: "Tên hiển thị và command của MCP server phải hợp lệ.",
+      });
+      return;
+    }
+
+    if (body.args !== undefined && !Array.isArray(body.args)) {
+      this.sendJson(res, 400, { ok: false, error: "args phải là mảng chuỗi." });
+      return;
+    }
+    const rawArgs = Array.isArray(body.args) ? body.args : [];
+    if (rawArgs.length > 20) {
+      this.sendJson(res, 400, { ok: false, error: "Số lượng args vượt quá giới hạn 20." });
+      return;
+    }
+    const args: string[] = [];
+    for (const item of rawArgs) {
+      const argStr = String(item ?? "");
+      if (argStr.includes("\0")) {
+        this.sendJson(res, 400, { ok: false, error: "args chứa ký tự không hợp lệ." });
+        return;
+      }
+      args.push(argStr);
+    }
+
+    let env: Record<string, string> | undefined;
+    if (body.env !== undefined) {
+      if (!body.env || typeof body.env !== "object" || Array.isArray(body.env)) {
+        this.sendJson(res, 400, { ok: false, error: "env phải là object key-value chuỗi." });
+        return;
+      }
+      const entries = Object.entries(body.env as Record<string, unknown>);
+      if (entries.length > 20) {
+        this.sendJson(res, 400, { ok: false, error: "Số biến môi trường vượt quá giới hạn 20." });
+        return;
+      }
+      env = {};
+      for (const [k, v] of entries) {
+        const cleanKey = k.trim();
+        const valStr = String(v ?? "");
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(cleanKey) || valStr.includes("\0")) {
+          this.sendJson(res, 400, {
+            ok: false,
+            error: `Biến môi trường "${cleanKey}" không hợp lệ.`,
+          });
+          return;
+        }
+        env[cleanKey] = valStr;
+      }
+    }
+
+    const proposalRes = await this.deps.getTelegramBot().submitMcpServerProposal({
+      chatId: thread.chatId,
+      topicId: thread.topicId,
+      threadKey: thread.threadKey,
+      server: { id, name, command, args, ...(env ? { env } : {}) },
+    });
+
+    if (!proposalRes.ok) {
+      this.sendJson(res, 400, { ok: false, error: proposalRes.error });
+      return;
+    }
+
+    this.deps.auditStore.log({
+      kind: "mcp.proposal_sent",
+      threadKey: thread.threadKey,
+      actor: "mcp",
+      summary: `Gửi đề xuất thêm MCP "${id}" (${command}) lên Telegram`,
+      detail: {
+        id,
+        name,
+        command,
+        args,
+        envKeys: env ? Object.keys(env) : [],
+      },
+    });
+
+    this.sendJson(res, 200, { ok: true, message: proposalRes.message });
   }
 
   private async handleApi(

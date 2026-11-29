@@ -432,6 +432,7 @@ export function buildServerRequestPolicyInput(
       "telegram_send_photo",
       "telegram_send_file",
       "telegram_send_message",
+      "telegram_propose_mcp_server",
     ]);
 
     const allowedAutoServers = new Set(
