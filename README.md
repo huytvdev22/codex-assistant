@@ -52,6 +52,21 @@ codex-chatgpt-web (127.0.0.1:17841) → AI Studio / Gemini / ChatGPT / M365
 
 ## Cài đặt & Khởi chạy nhanh
 
+### Cách 1: Tải bản Release dựng sẵn (`.zip`, khuyên dùng)
+
+Các bản `.zip` trong mục **GitHub Releases** đã build sẵn `dist/` (server + Web UI) và kèm sẵn `node_modules/` đúng theo từng hệ điều hành (`darwin-arm64`, `win32-x64`, `linux-x64`) nên **không cần chạy `npm install` hay `npm run build`**.
+
+1. Tải đúng gói `.zip` cho máy của bạn (macOS Apple Silicon, Windows 64-bit, hoặc Linux/WSL2) rồi giải nén.
+2. Mở Terminal / PowerShell tại thư mục vừa giải nén và chạy:
+   ```sh
+   npm run setup
+   npm run doctor
+   npm start
+   ```
+   *(Hoặc chạy nền: `npm run start:daemon`, xem trạng thái: `npm run status`, dừng: `npm stop`. Trên macOS có thể chạy thêm `npm run install:launchd`.)*
+
+### Cách 2: Cài đặt từ mã nguồn
+
 1. **Cài dependencies và build:**
    ```sh
    npm install
@@ -209,4 +224,8 @@ src/
 - Đồng bộ lại TypeScript bindings khi nâng cấp `codex` CLI:
   ```sh
   npm run sync:protocol
+  ```
+- Đóng gói file `.zip` release cho hệ điều hành hiện tại (xuất ra `release/`):
+  ```sh
+  npm run package:release
   ```
