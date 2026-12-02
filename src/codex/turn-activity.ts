@@ -41,12 +41,14 @@ export function sanitizeActivityText(text: string, workspaceDir?: string): strin
   let out = String(text || "");
   if (workspaceDir) {
     const cleanRoot = path.resolve(workspaceDir);
+    out = out.split(`${cleanRoot}${path.sep}`).join("");
     out = out.split(`${cleanRoot}/`).join("");
     out = out.split(cleanRoot).join(".");
   }
-  const homeDir = process.env.HOME;
+  const homeDir = process.env.HOME || process.env.USERPROFILE;
   if (homeDir) {
     const cleanHome = path.resolve(homeDir);
+    out = out.split(`${cleanHome}${path.sep}`).join("~/");
     out = out.split(`${cleanHome}/`).join("~/");
     out = out.split(cleanHome).join("~");
   }
@@ -67,7 +69,7 @@ export function compactActivityPath(targetPath: string, workspaceDir?: string): 
     const rel = path.relative(resolvedRoot, resolvedTarget);
     if (rel === "") return ".";
     if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
-      return rel;
+      return rel.replaceAll("\\", "/");
     }
   }
   return sanitizeActivityText(clean, workspaceDir);
