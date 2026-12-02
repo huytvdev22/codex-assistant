@@ -43,7 +43,7 @@ codex-chatgpt-web (127.0.0.1:17841) → AI Studio / Gemini / ChatGPT / M365
 
 ## Yêu cầu hệ thống
 
-- macOS (hoặc môi trường có `codex` CLI hỗ trợ `codex app-server`)
+- **macOS**, **Windows (WSL2)** hoặc **Windows Native** (môi trường có `codex` CLI hỗ trợ `codex app-server`)
 - **Node.js `>= 22.0.0`** và `npm`
 - **Codex CLI** (`codex-cli >= 0.171.0`) đã cài trong `PATH`
 - **Gateway [`codex-chatgpt-web`](../1.m365-codex/codex-chatgpt-web)** đang chạy tại `http://127.0.0.1:17841`
@@ -90,6 +90,70 @@ codex-chatgpt-web (127.0.0.1:17841) → AI Studio / Gemini / ChatGPT / M365
    npm run install:launchd
    ```
    Lệnh này đóng gói wrapper `~/Applications/CodexAssistantDaemon.app` và nạp `~/Library/LaunchAgents/com.codex-assistant.daemon.plist`. Nếu dùng `Allowed Roots` như `~/Documents`, `~/Downloads`, `~/Desktop`, hãy cấp quyền **Files and Folders** cho `CodexAssistantDaemon.app` trong *System Settings → Privacy & Security*.
+
+---
+
+## Cài đặt trên Windows
+
+### Option 1: Windows qua WSL2 (Khuyên dùng)
+
+Chạy trong **Ubuntu/Linux trên WSL2** giúp môi trường tương thích tốt nhất với `codex` CLI và đường dẫn POSIX.
+
+1. **Cài WSL2 & Ubuntu** (nếu chưa có) trên PowerShell (Admin):
+   ```powershell
+   wsl --install
+   ```
+2. **Mở terminal Ubuntu (WSL2)**, cài **Node.js >= 22** và **Codex CLI** (`codex-cli >= 0.171.0`) vào `PATH`.
+3. **Clone/di chuyển vào thư mục dự án** (nên đặt trong filesystem của WSL như `~/projects/1.codex-assistant` để tránh chậm I/O) rồi chạy các bước cài đặt chuẩn:
+   ```sh
+   npm install
+   npm run sync:protocol
+   npm run build
+   npm run setup
+   npm run doctor
+   ```
+4. **Kết nối Gateway `codex-chatgpt-web`:**
+   - Nếu Gateway chạy trong cùng WSL2: giữ nguyên `http://127.0.0.1:17841`.
+   - Nếu Gateway chạy trên Windows host: đảm bảo `codex-chatgpt-web` lắng nghe hoặc được forward tới WSL2 (hoặc cấu hình URL Gateway tương ứng trong Admin Web UI).
+5. **Khởi chạy Daemon trong WSL2:**
+   ```sh
+   node dist/cli.js start --daemon
+   npm run status
+   ```
+   *(Lưu ý: Không dùng `npm run install:launchd` trên WSL2. Nếu muốn tự chạy khi mở máy, có thể tạo Task Scheduler trên Windows gọi `wsl -d Ubuntu -- bash -lc "cd ~/projects/1.codex-assistant && node dist/cli.js start --daemon"`.)*
+
+### Option 2: Windows Native (PowerShell / CMD)
+
+Chạy trực tiếp trên Windows không qua WSL2.
+
+1. **Yêu cầu:**
+   - Cài **Node.js >= 22.0.0** cho Windows.
+   - Cài **Codex CLI** (`codex-cli >= 0.171.0`) bản Windows và đảm bảo lệnh `codex` chạy được trong PowerShell/CMD.
+   - Chạy **Gateway `codex-chatgpt-web`** tại `http://127.0.0.1:17841`.
+2. **Cài đặt và ghép nối Bot (PowerShell):**
+   ```powershell
+   npm install
+   npm run sync:protocol
+   npm run build
+   npm run setup
+   npm run doctor
+   ```
+3. **Khởi chạy Daemon:**
+   - Chạy trực tiếp:
+     ```powershell
+     npm start
+     ```
+   - Hoặc chạy nền:
+     ```powershell
+     node dist/cli.js start --daemon
+     npm run status
+     ```
+4. **Tự khởi động cùng Windows:**
+   - Không dùng `npm run install:launchd` (chỉ dành cho macOS).
+   - Mở **Task Scheduler** → *Create Basic Task* → Trigger: *When I log on* → Action: *Start a program* trỏ tới `node.exe` với arguments `dist\cli.js start --daemon` và *Start in* là thư mục dự án.
+5. **Lưu ý khi dùng Windows Native:**
+   - Thư mục dữ liệu mặc định nằm tại `%USERPROFILE%\.codex-assistant\` và workspace tại `%USERPROFILE%\CodexAssistant\`.
+   - Khi cấu hình `Allowed Roots` trong Admin Web UI, dùng đường dẫn Windows (ví dụ `C:\Users\<TenBan>\Documents`).
 
 ---
 
